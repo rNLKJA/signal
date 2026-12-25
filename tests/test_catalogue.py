@@ -9,6 +9,11 @@ from signalkit.api import create_app
 from signalkit.data import catalogue
 
 
+@pytest.fixture(autouse=True)
+def _explorer_on(monkeypatch):
+    monkeypatch.setenv("SIGNAL_EXPLORER", "1")
+
+
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
     def fake_search(query="", limit=20, portal="sa"):
@@ -181,7 +186,10 @@ def test_preview_is_governed(client):
     entry = client.get(f"/decisions/{body['decision_id']}").json()
     assert entry["decision_category"] == "retrieval"
     assert "sa" in entry["tags"]
-    assert "res-1" in entry["data_sources"][0]
+    # the public copy says a title was left out; the log itself keeps the source
+    assert "data_sources" in entry["withheld"]
+    logged = client.app.state.analyst.get_decision(body["decision_id"])
+    assert "res-1" in logged.data_sources[0]
 
 
 def test_unknown_portal_rejected(client):

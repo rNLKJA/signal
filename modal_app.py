@@ -39,6 +39,8 @@ llm_secret = modal.Secret.from_name("signal-llm")
 # min_containers=1: one container stays resident so a visitor's first
 # click never pays a cold start. Costs idle compute (fits Modal's free
 # credits at current usage); remove the parameter to go scale-to-zero.
+# concurrent: without it the container answers one request at a time, so one slow or
+# unfinished request holds up every other visitor.
 @app.function(
     image=image,
     volumes={"/data": decisions_volume},
@@ -46,6 +48,7 @@ llm_secret = modal.Secret.from_name("signal-llm")
     max_containers=1,
     min_containers=1,
 )
+@modal.concurrent(max_inputs=100)
 @modal.asgi_app()
 def api():
     import os

@@ -157,7 +157,7 @@
   .ds-table th, .ds-table td { white-space: nowrap; }
   .toggle.modes { margin: 0 0 1rem; }
   .toggle.modes button { padding: .45rem 1.1rem; font-size: .9rem; }
-  form[hidden] { display: none; }   /* the form{display:flex} rule overrides [hidden] otherwise */
+  form[hidden], .toggle[hidden] { display: none; }   /* their display rules override [hidden] otherwise */
   .ds-res-row { display: inline-flex; align-items: center; gap: .3rem; margin: 0 .4rem .35rem 0; }
   #ds-selbar { margin-bottom: .8rem; display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
   #cmp-map, #geo-map { height: 380px; margin-top: .6rem; border-radius: 10px; overflow: hidden; border: 1px solid var(--border); }
@@ -174,12 +174,11 @@
 <body>
 <main>
   <h1>Signal <span class="v" id="version"></span></h1>
-  <p class="tagline">A governed analyst over South Australian and New York City crime data, and a
-    governed explorer over the SA / NSW / VIC open-data portals. Every answer is audit-logged before
-    it is returned — the trail is below, live. <a href="/docs">API docs</a> ·
+  <p class="tagline">A governed analyst over South Australian and New York City crime data. Every
+    answer is audit-logged before it is returned — the trail is below, live. <a href="/docs">API docs</a> ·
     <a href="https://github.com/rNLKJA/signal">source</a></p>
 
-  <div class="toggle modes" role="group" aria-label="Mode">
+  <div class="toggle modes" id="modes" role="group" aria-label="Mode" hidden>
     <button type="button" id="mode-crime" aria-pressed="true">SA crime analyst</button>
     <button type="button" id="mode-explore" aria-pressed="false">Explore data.sa / NSW / VIC</button>
   </div>
@@ -200,13 +199,13 @@
         <option>Other against the person</option>
       </datalist>
     </label>
-    <label>Region (substring, blank = all)
+    <label>Region (full name, blank = all)
       <input name="region" list="region-options" placeholder="all SA regions" autocomplete="off">
       <datalist id="region-options">
         <option>Adelaide</option><option>Salisbury</option><option>Elizabeth</option>
         <option>Port Augusta</option><option>Port Lincoln</option><option>Mount Gambier</option>
         <option>Murray Bridge</option><option>Morphett Vale</option><option>Modbury</option>
-        <option>Prospect</option><option>Oaklands Park</option><option>Smithfield</option>
+        <option>Prospect</option><option>Oaklands Park</option><option>Port Augusta West</option>
         <option>Whyalla Norrie</option><option>Whyalla Stuart</option>
       </datalist>
     </label>
@@ -256,12 +255,13 @@
       </div>
       <div id="extra-holder"></div>
       <p class="gov" id="gov"></p>
-      <details class="review" id="review-box">
+      <details class="review" id="review-box" hidden>
         <summary>Record human review</summary>
         <div class="review-form">
-          <input id="rv-reviewer" placeholder="reviewer — email or role" autocomplete="off">
+          <input id="rv-reviewer" maxlength="80" placeholder="reviewer — email or role" autocomplete="off">
           <label class="rv-chk"><input type="checkbox" id="rv-override"> override the result</label>
-          <input id="rv-reason" placeholder="override reason (required if overriding)" autocomplete="off">
+          <input id="rv-reason" maxlength="500" placeholder="override reason (required if overriding)" autocomplete="off">
+          <input id="rv-key" type="password" placeholder="review key" autocomplete="off">
           <button type="button" id="rv-submit">Submit review</button>
           <span id="rv-msg" class="hint"></span>
         </div>
@@ -294,6 +294,8 @@
         <thead><tr><th>Decision</th><th>When (UTC)</th><th>Model</th><th>Input</th><th>Faithfulness</th><th>Human review</th></tr></thead>
         <tbody id="audit-body"><tr><td colspan="6" class="hint">No decisions logged yet — ask something.</td></tr></tbody>
       </table>
+      <p class="hint">This public copy shows what Signal wrote and the filters people chose. Their
+        questions, anything a reviewer typed and dataset titles are left out.</p>
       <div class="chips" id="gov-panel"></div>
       <details class="review" id="gov-details">
         <summary>DTA Policy v2.0 governance artifacts — use-case register &amp; transparency statement</summary>
@@ -329,6 +331,22 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
+
+// html`…` escapes every value placed inside it, unless that value is html`…` itself.
+// put() is the only place that writes markup into the page. Between them, nothing
+// from the log or from an open-data portal can become part of the page's code.
+class Markup {
+  constructor(text) { this.text = text; }
+  toString() { return this.text; }
+}
+const ENTITIES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;", "`": "&#96;" };
+const markup = (v) => v instanceof Markup ? v.text
+  : Array.isArray(v) ? v.map(markup).join("")
+  : String(v ?? "").replace(/[&<>"'`]/g, (c) => ENTITIES[c]);
+const html = (parts, ...values) =>
+  new Markup(parts.map((part, i) => part + (i < values.length ? markup(values[i]) : "")).join(""));
+const put = (el, ...parts) => { el.innerHTML = markup(parts); };
+
 const SERIES_COLORS = ["var(--s1)", "var(--s2)", "var(--s3)", "var(--s4)", "var(--s5)"];
 let lastAnswer = null;
 let lastCompare = null;
@@ -374,7 +392,9 @@ async function loadVersion() {
     $("version").textContent = "v" + (await r.json()).version;
   } catch { /* cosmetic only */ }
   try {
-    const d = (await (await fetch("/api")).json()).data;
+    const { data: d, features } = await (await fetch("/api")).json();
+    $("modes").hidden = !features?.explorer;
+    $("review-box").hidden = !features?.reviews;
     if (d && d.window) {
       $("data-asof").textContent =
         ` Data window ${d.window.start} to ${d.window.end}; snapshot fetched ${d.fetched_at}.`;
@@ -390,29 +410,29 @@ function trendSVG(monthly, anomalies, type) {
   const x = (i) => PAD + i * bw + bw * 0.39;
   const y = (v) => baseline - (max ? (v / max) * (H - PAD * 2) : 0);
   const labels = entries.map(([month], i) =>
-    `<text x="${x(i).toFixed(1)}" y="${baseline + 14}" text-anchor="middle"
-       font-size="9" fill="var(--muted)">${i % 2 ? "" : month.slice(2)}</text>`).join("");
+    html`<text x="${x(i).toFixed(1)}" y="${baseline + 14}" text-anchor="middle"
+       font-size="9" fill="var(--muted)">${i % 2 ? "" : month.slice(2)}</text>`);
   let marks;
   if (type === "line") {
     const pts = entries.map(([, v], i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
     const dots = entries.map(([month, v], i) => {
       const anomalous = anomalies.includes(month);
       const tip = `${month}: ${v.toLocaleString()} offences${anomalous ? " (anomaly)" : ""}`;
-      return `<circle cx="${x(i).toFixed(1)}" cy="${y(v).toFixed(1)}" r="${anomalous ? 5 : 3}"
+      return html`<circle cx="${x(i).toFixed(1)}" cy="${y(v).toFixed(1)}" r="${anomalous ? 5 : 3}"
         fill="${anomalous ? "var(--bar-anomaly)" : "var(--bar)"}" data-tip="${tip}"/>`;
-    }).join("");
-    marks = `<polyline points="${pts}" fill="none" stroke="var(--bar)" stroke-width="2"/>` + dots;
+    });
+    marks = [html`<polyline points="${pts}" fill="none" stroke="var(--bar)" stroke-width="2"/>`, dots];
   } else {
     marks = entries.map(([month, v], i) => {
       const anomalous = anomalies.includes(month);
       const tip = `${month}: ${v.toLocaleString()} offences${anomalous ? " (anomaly)" : ""}`;
-      return `<rect x="${(PAD + i * bw).toFixed(1)}" y="${y(v).toFixed(1)}"
+      return html`<rect x="${(PAD + i * bw).toFixed(1)}" y="${y(v).toFixed(1)}"
         width="${(bw * 0.78).toFixed(1)}" height="${(baseline - y(v)).toFixed(1)}" rx="2"
         fill="${anomalous ? "var(--bar-anomaly)" : "var(--bar)"}" data-tip="${tip}"/>`;
-    }).join("");
+    });
   }
   const desc = `Monthly offence counts from ${entries[0][0]} to ${entries.at(-1)[0]}, peak ${max.toLocaleString()}.`;
-  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${desc}">
+  return html`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${desc}">
     <line x1="${PAD}" y1="${baseline}" x2="${W}" y2="${baseline}" stroke="var(--border)"/>
     <text x="${PAD}" y="14" font-size="10" fill="var(--muted)">peak ${max.toLocaleString()}/month</text>
     ${marks}${labels}</svg>`;
@@ -426,15 +446,15 @@ function hbarSVG(rows, colorFor) {
     const w = max ? (r.count / max) * (W - 130) : 0;
     const yy = 4 + i * rowH;
     const tip = `${r.label}: ${r.count.toLocaleString()} — click to filter`;
-    return `<g class="hit" tabindex="0" role="button" data-offense="${r.label}" data-tip="${tip}"
+    return html`<g class="hit" tabindex="0" role="button" data-offense="${r.label}" data-tip="${tip}"
         aria-label="Filter to ${r.label}, ${r.count.toLocaleString()} offences">
       <rect x="0" y="${yy - 2}" width="${W}" height="${rowH}" fill="transparent"/>
       <rect x="${PADL}" y="${yy}" width="${w.toFixed(1)}" height="16" rx="2" fill="${colorFor(r, i)}"/>
       <text x="${PADL + w + 6}" y="${yy + 12}" font-size="10" fill="var(--text)">${r.count.toLocaleString()}</text>
       <text x="${PADL}" y="${yy + 25}" font-size="8.5" fill="var(--muted)">${r.label}</text></g>`;
-  }).join("");
+  });
   const desc = rows.map((r) => `${r.label} ${r.count.toLocaleString()}`).join(", ");
-  return `<svg viewBox="0 0 ${W} ${H + rows.length * 10}" role="img" aria-label="${desc}">${bars}</svg>`;
+  return html`<svg viewBox="0 0 ${W} ${H + rows.length * 10}" role="img" aria-label="${desc}">${bars}</svg>`;
 }
 
 function stackedSVG(split) {
@@ -444,15 +464,15 @@ function stackedSVG(split) {
   let xPos = 0;
   const segs = Object.entries(split).map(([k, v], i) => {
     const w = total ? (v / total) * W : 0;
-    const seg = `<rect x="${xPos.toFixed(1)}" y="2" width="${w.toFixed(1)}" height="18"
+    const seg = html`<rect x="${xPos.toFixed(1)}" y="2" width="${w.toFixed(1)}" height="18"
       fill="${SERIES_COLORS[i % 5]}" data-tip="${k}: ${v.toLocaleString()} (${Math.round((v / total) * 100)}%)"/>`;
     xPos += w;
     return seg;
-  }).join("");
+  });
   const legend = Object.entries(split).map(([k, v], i) =>
-    `<span><span class="sw" style="background:${SERIES_COLORS[i % 5]}"></span>${k} ${Math.round((v / total) * 100)}%</span>`).join("");
+    html`<span><span class="sw" style="background:${SERIES_COLORS[i % 5]}"></span>${k} ${Math.round((v / total) * 100)}%</span>`);
   const desc = Object.entries(split).map(([k, v]) => `${k} ${v.toLocaleString()}`).join(", ");
-  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${desc}">${segs}</svg>
+  return html`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${desc}">${segs}</svg>
     <div class="legend">${legend}</div>`;
 }
 
@@ -466,15 +486,15 @@ function compareSVG(series) {
   const lines = series.map((s, si) => {
     const pts = months.map((m, i) => `${x(i).toFixed(1)},${y(s.monthly_counts[m]).toFixed(1)}`).join(" ");
     const dots = months.map((m, i) =>
-      `<circle cx="${x(i).toFixed(1)}" cy="${y(s.monthly_counts[m]).toFixed(1)}" r="2.5"
-         fill="${SERIES_COLORS[si % 5]}" data-tip="${s.region} ${m}: ${s.monthly_counts[m].toLocaleString()}"/>`).join("");
-    return `<polyline points="${pts}" fill="none" stroke="${SERIES_COLORS[si % 5]}" stroke-width="2"/>` + dots;
-  }).join("");
+      html`<circle cx="${x(i).toFixed(1)}" cy="${y(s.monthly_counts[m]).toFixed(1)}" r="2.5"
+         fill="${SERIES_COLORS[si % 5]}" data-tip="${s.region} ${m}: ${s.monthly_counts[m].toLocaleString()}"/>`);
+    return [html`<polyline points="${pts}" fill="none" stroke="${SERIES_COLORS[si % 5]}" stroke-width="2"/>`, dots];
+  });
   const labels = months.map((m, i) =>
-    `<text x="${x(i).toFixed(1)}" y="${baseline + 14}" text-anchor="middle" font-size="9"
-       fill="var(--muted)">${i % 2 ? "" : m.slice(2)}</text>`).join("");
+    html`<text x="${x(i).toFixed(1)}" y="${baseline + 14}" text-anchor="middle" font-size="9"
+       fill="var(--muted)">${i % 2 ? "" : m.slice(2)}</text>`);
   const desc = `Monthly offences by region, ${months[0]} to ${months.at(-1)}.`;
-  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${desc}">
+  return html`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${desc}">
     <line x1="${PAD}" y1="${baseline}" x2="${W - PAD}" y2="${baseline}" stroke="var(--border)"/>
     <text x="${PAD}" y="14" font-size="10" fill="var(--muted)">peak ${max.toLocaleString()}/month</text>
     ${lines}${labels}</svg>`;
@@ -487,11 +507,11 @@ const _maps = {};
 function leafletMap(id, points, opts = {}) {
   const el = $(id);
   if (typeof L === "undefined") {
-    el.innerHTML = '<p class="hint">Map unavailable (offline — base tiles need a connection).</p>';
+    put(el, html`<p class="hint">Map unavailable (offline — base tiles need a connection).</p>`);
     return;
   }
   if (_maps[id]) { _maps[id].remove(); delete _maps[id]; }
-  el.innerHTML = "";
+  put(el);
   // Canvas renderer repaints reliably after the container is resized — the SVG
   // renderer can leave circle markers clipped/invisible when the map is built
   // while its panel is still being shown.
@@ -509,7 +529,7 @@ function leafletMap(id, points, opts = {}) {
     const marker = L.circleMarker([p.lat, p.lon], {
       radius, color: "#ffffff", weight: 1.5, fillColor: color, fillOpacity: 0.85,
     }).addTo(map);
-    if (p.label) marker.bindPopup(p.label);
+    if (p.label) marker.bindPopup(markup(p.label));
     if (opts.onClick && p.region) marker.on("click", () => opts.onClick(p.region));
     latlngs.push([p.lat, p.lon]);
   });
@@ -518,7 +538,7 @@ function leafletMap(id, points, opts = {}) {
     else if (latlngs.length) map.fitBounds(latlngs, { padding: [30, 30], maxZoom: 14 });
   };
   fit();
-  if (!latlngs.length) el.innerHTML = '<p class="hint">No mappable points in this result.</p>';
+  if (!latlngs.length) put(el, html`<p class="hint">No mappable points in this result.</p>`);
   // The container is often just-shown/zero-size at init; once the layout
   // settles, resize the map and re-fit so the markers paint in the right place.
   setTimeout(() => { map.invalidateSize(); fit(); }, 80);
@@ -530,9 +550,9 @@ function renderRegionMap(series) {
     .map((s, i) => ({
       lat: REGION_COORDS[s.region][1], lon: REGION_COORDS[s.region][0],
       value: s.total, region: s.region, color: SERIES_HEX[i % SERIES_HEX.length],
-      label: `<b>${s.region}</b><br>${s.total.toLocaleString()} offences — click to drill in`,
+      label: html`<b>${s.region}</b><br>${s.total.toLocaleString()} offences — click to drill in`,
     }));
-  if (!pts.length) { $("cmp-map").innerHTML = '<p class="hint">No mappable regions in this result.</p>'; return; }
+  if (!pts.length) { put($("cmp-map"), html`<p class="hint">No mappable regions in this result.</p>`); return; }
   leafletMap("cmp-map", pts, {
     sized: true,
     onClick: (region) => {
@@ -554,15 +574,15 @@ function geoColumns(fields) {
 function pct(v, suffix) {
   if (v === null || v === undefined) return "";
   const arrow = v >= 0 ? "▲" : "▼";
-  return `<span class="chip">${suffix} <b>${arrow} ${Math.abs(v)}%</b></span>`;
+  return html`<span class="chip">${suffix} <b>${arrow} ${Math.abs(v)}%</b></span>`;
 }
 
 // Narrative faithfulness: how well the served summary matches the computed
 // stats (1.0 = no fabricated figures). Only shown when a score is present.
 function faithfulnessChip(score) {
   if (score === null || score === undefined) return "";
-  return `<span class="chip" title="Every figure in the narrative was checked against the computed statistics">`
-    + `faithfulness <b>✓ ${Math.round(score * 100)}%</b></span>`;
+  return html`<span class="chip" title="Every figure in the narrative was checked against the computed statistics">
+    faithfulness <b>✓ ${Math.round(score * 100)}%</b></span>`;
 }
 
 // Audit-table cell: faithfulness %, flagging rows where an unfaithful LLM
@@ -570,7 +590,7 @@ function faithfulnessChip(score) {
 function auditFaithfulness(e) {
   if (e.faithfulness_score === null || e.faithfulness_score === undefined) return "—";
   if ((e.tags || []).includes("faithfulness-fallback")) {
-    return `<span title="LLM narrative rejected by the faithfulness eval; template served">↩ template</span>`;
+    return html`<span title="LLM narrative rejected by the faithfulness eval; template served">↩ template</span>`;
   }
   return `${Math.round(e.faithfulness_score * 100)}%`;
 }
@@ -689,20 +709,20 @@ const MONTH_ABBR = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
   "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 function renderSeasonHeatmap(holder, monthly) {
   const years = [...new Set(Object.keys(monthly).map((m) => m.slice(0, 4)))].sort();
-  if (!years.length) { holder.innerHTML = ""; return; }
+  if (!years.length) { put(holder); return; }
   const present = Object.values(monthly);
   const max = Math.max(1, ...present);
   const cw = 40, ch = 26, padL = 44, padT = 18, gap = 3;
   const W = padL + 12 * cw, H = padT + years.length * ch + 4;
 
   const monthLabels = MONTH_ABBR.map((m, i) =>
-    `<text x="${padL + i * cw + cw / 2}" y="${padT - 6}" text-anchor="middle"
-       font-size="10" fill="var(--muted)">${m}</text>`).join("");
+    html`<text x="${padL + i * cw + cw / 2}" y="${padT - 6}" text-anchor="middle"
+       font-size="10" fill="var(--muted)">${m}</text>`);
 
-  let cells = "";
+  const cells = [];
   years.forEach((y, r) => {
-    cells += `<text x="${padL - 8}" y="${padT + r * ch + ch / 2 + 4}" text-anchor="end"
-        font-size="10" fill="var(--muted)">${y}</text>`;
+    cells.push(html`<text x="${padL - 8}" y="${padT + r * ch + ch / 2 + 4}" text-anchor="end"
+        font-size="10" fill="var(--muted)">${y}</text>`);
     MONTH_ABBR.forEach((_, c) => {
       const key = `${y}-${String(c + 1).padStart(2, "0")}`;
       const x = padL + c * cw + gap / 2, yy = padT + r * ch + gap / 2;
@@ -710,46 +730,45 @@ function renderSeasonHeatmap(holder, monthly) {
       if (key in monthly) {
         const v = monthly[key];
         const op = (0.16 + 0.84 * (v / max)).toFixed(3);
-        cells += `<rect x="${x}" y="${yy}" width="${w}" height="${h}" rx="3"
-            fill="var(--bar)" fill-opacity="${op}"><title>${key}: ${v.toLocaleString()} offences</title></rect>`;
+        cells.push(html`<rect x="${x}" y="${yy}" width="${w}" height="${h}" rx="3"
+            fill="var(--bar)" fill-opacity="${op}"><title>${key}: ${v.toLocaleString()} offences</title></rect>`);
       } else {
-        cells += `<rect x="${x}" y="${yy}" width="${w}" height="${h}" rx="3"
-            fill="var(--panel)" stroke="var(--border)" stroke-width="1"/>`;
+        cells.push(html`<rect x="${x}" y="${yy}" width="${w}" height="${h}" rx="3"
+            fill="var(--panel)" stroke="var(--border)" stroke-width="1"/>`);
       }
     });
   });
 
-  holder.innerHTML =
-    `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img"
+  put(holder, html`<svg viewBox="0 0 ${W} ${H}" width="100%" role="img"
        aria-label="Seasonal heatmap: monthly offence volume by calendar month and year, darker is higher.">
       ${monthLabels}${cells}
-    </svg>`;
+    </svg>`);
 }
 
 // Statistical reading — the inferential layer made legible next to the chart.
 function statCardHTML(s) {
   if (s == null || s.trend_p_value == null) {
-    return '<p class="hint">Window too short for inferential statistics (needs ≥ 4 months).</p>';
+    return html`<p class="hint">Window too short for inferential statistics (needs ≥ 4 months).</p>`;
   }
   const sig = s.trend_significant
-    ? `<span class="stat-sig">significant ${s.trend_direction} trend</span>`
-    : `<span class="stat-flat">no significant trend</span>`;
+    ? html`<span class="stat-sig">significant ${s.trend_direction} trend</span>`
+    : html`<span class="stat-flat">no significant trend</span>`;
   const ci = Array.isArray(s.sen_slope_ci)
-    ? ` <span class="hint">(95% CI ${s.sen_slope_ci[0]} to ${s.sen_slope_ci[1]})</span>` : "";
+    ? html` <span class="hint">(95% CI ${s.sen_slope_ci[0]} to ${s.sen_slope_ci[1]})</span>` : "";
   const rows = [
-    `<li><b>Mann-Kendall:</b> ${sig} (p=${s.trend_p_value})</li>`,
-    `<li><b>Sen slope:</b> ${s.sen_slope_per_month} offences/month${ci}</li>`,
+    html`<li><b>Mann-Kendall:</b> ${sig} (p=${s.trend_p_value})</li>`,
+    html`<li><b>Sen slope:</b> ${s.sen_slope_per_month} offences/month${ci}</li>`,
   ];
   if (s.seasonal_strength != null) {
     const peak = MONTH_ABBR[(s.seasonal_peak_month || 1) - 1];
     const trough = MONTH_ABBR[(s.seasonal_trough_month || 1) - 1];
-    const cav = s.seasonality_established ? "" : ' <span class="hint">· indicative (&lt;2yr)</span>';
-    rows.push(`<li><b>Seasonality:</b> strength ${s.seasonal_strength}, peak ${peak}, trough ${trough}${cav}</li>`);
+    const cav = s.seasonality_established ? "" : html` <span class="hint">· indicative (&lt;2yr)</span>`;
+    rows.push(html`<li><b>Seasonality:</b> strength ${s.seasonal_strength}, peak ${peak}, trough ${trough}${cav}</li>`);
   }
   if (s.forecast && s.forecast.length) {
-    rows.push(`<li><b>Forecast:</b> ${s.forecast.map((f) => `${f.month} ~${Math.round(f.point)}`).join(", ")}</li>`);
+    rows.push(html`<li><b>Forecast:</b> ${s.forecast.map((f) => `${f.month} ~${Math.round(f.point)}`).join(", ")}</li>`);
   }
-  return `<ul class="stat-list">${rows.join("")}</ul>`;
+  return html`<ul class="stat-list">${rows}</ul>`;
 }
 
 function renderComparePlotly(holder, series) {
@@ -799,7 +818,7 @@ function renderTrendChart() {
   const s = lastAnswer.stats;
   const holder = $("chart-holder");
   if (plotlyOK) renderTrendPlotly(holder, s.monthly_counts, s.anomalous_months, chartType, s.forecast);
-  else holder.innerHTML = trendSVG(s.monthly_counts, s.anomalous_months, chartType);
+  else put(holder, trendSVG(s.monthly_counts, s.anomalous_months, chartType));
 }
 
 // The one answer panel serves three result kinds. setPanelMode shows only the
@@ -810,11 +829,11 @@ function setPanelMode(mode) {
   $("stat-viz").style.display = mode === "crime" ? "" : "none";
   $("chart-toggle").style.display = mode === "preview" ? "none" : "";
   $("review-box").style.display = mode === "preview" ? "none" : "";
-  if (mode !== "preview") $("extra-holder").innerHTML = "";
+  if (mode !== "preview") put($("extra-holder"));
   if (mode !== "crime") {
     if (plotlyOK) Plotly.purge($("chart-holder"));
-    $("chart-holder").innerHTML = "";
-    $("season-holder").innerHTML = "";  // plain SVG, no Plotly state to purge
+    put($("chart-holder"));
+    put($("season-holder"));  // plain SVG, no Plotly state to purge
   }
 }
 
@@ -825,21 +844,21 @@ function renderAnswer(d) {
   setPanelMode("crime");
   $("narrative").textContent = d.narrative;
   const s = d.stats;
-  $("chips").innerHTML =
-    `<span class="chip">total <b>${s.total_offences.toLocaleString()}</b></span>` +
-    `<span class="chip">trend <b>${s.trend_direction}</b></span>` +
-    pct(s.mom_change_pct, "MoM") + pct(s.yoy_change_pct, "YoY") +
-    `<span class="chip ${d.human_review_required ? "review-yes" : "review-no"}">
-       human review ${d.human_review_required ? "required" : "not required"}</span>` +
-    faithfulnessChip(d.faithfulness_score);
+  put($("chips"),
+    html`<span class="chip">total <b>${s.total_offences.toLocaleString()}</b></span>`,
+    html`<span class="chip">trend <b>${s.trend_direction}</b></span>`,
+    pct(s.mom_change_pct, "MoM"), pct(s.yoy_change_pct, "YoY"),
+    html`<span class="chip ${d.human_review_required ? "review-yes" : "review-no"}">
+       human review ${d.human_review_required ? "required" : "not required"}</span>`,
+    faithfulnessChip(d.faithfulness_score));
   renderTrendChart();
-  $("top-holder").innerHTML = hbarSVG(
-    s.top_offenses.map((t) => ({ label: t.offense, count: t.count })), () => "var(--bar)");
-  $("law-holder").innerHTML = stackedSVG(s.by_offense_division);
+  put($("top-holder"), hbarSVG(
+    s.top_offenses.map((t) => ({ label: t.offense, count: t.count })), () => "var(--bar)"));
+  put($("law-holder"), stackedSVG(s.by_offense_division));
   renderSeasonHeatmap($("season-holder"), s.monthly_counts);
-  $("stat-card").innerHTML = statCardHTML(s);
-  $("gov").innerHTML = `Decision <a href="/decisions/${d.decision_id}"><code>${d.decision_id}</code></a>
-    · model <code>${d.model_used}</code> · source: ${d.data_source}`;
+  put($("stat-card"), statCardHTML(s));
+  put($("gov"), html`Decision <a href="/decisions/${d.decision_id}"><code>${d.decision_id}</code></a>
+    · model <code>${d.model_used}</code> · source: ${d.data_source}`);
 }
 
 // A data.sa preview, rendered in the same panel as a crime answer.
@@ -850,25 +869,25 @@ function renderPreview(d, resId, title) {
   setPanelMode("preview");
   $("narrative").textContent =
     `Preview of ${title} — ${d.total.toLocaleString()} rows, ${d.fields.length} columns.`;
-  $("chips").innerHTML =
-    `<span class="chip">rows <b>${d.total.toLocaleString()}</b></span>` +
-    `<span class="chip">columns <b>${d.fields.length}</b></span>` +
-    `<span class="chip">${currentPortal.toUpperCase()} preview</span>`;
+  put($("chips"),
+    html`<span class="chip">rows <b>${d.total.toLocaleString()}</b></span>`,
+    html`<span class="chip">columns <b>${d.fields.length}</b></span>`,
+    html`<span class="chip">${currentPortal.toUpperCase()} preview</span>`);
   const cols = d.fields.map((f) => f.id);
-  const head = cols.map((c) => `<th>${c}</th>`).join("");
+  const head = cols.map((c) => html`<th>${c}</th>`);
   const rows = d.records.map((rec) =>
-    `<tr>${cols.map((c) => `<td>${rec[c] ?? ""}</td>`).join("")}</tr>`).join("");
+    html`<tr>${cols.map((c) => html`<td>${rec[c]}</td>`)}</tr>`);
   const geo = geoColumns(d.fields);
-  $("extra-holder").innerHTML =
-    `<div class="ds-table"><table><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></div>
+  put($("extra-holder"),
+    html`<div class="ds-table"><table><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></div>
      <button type="button" id="ds-analyse" data-res="${resId}" data-title="${title}">Analyse trend</button>
-     <span id="ds-note" class="hint"></span>` +
-    (geo ? `<h2>Map</h2><p class="hint">This dataset has coordinates — plotting the previewed rows.</p><div id="geo-map"></div>` : "");
-  $("gov").innerHTML = `Decision <a href="/decisions/${d.decision_id}"><code>${d.decision_id}</code></a>
-    · catalogue preview · source: ${currentPortal}`;
+     <span id="ds-note" class="hint"></span>`,
+    geo ? html`<h2>Map</h2><p class="hint">This dataset has coordinates — plotting the previewed rows.</p><div id="geo-map"></div>` : "");
+  put($("gov"), html`Decision <a href="/decisions/${d.decision_id}"><code>${d.decision_id}</code></a>
+    · catalogue preview · source: ${currentPortal}`);
   if (geo) {
     const pts = d.records.map((rec) => {
-      const label = cols.slice(0, 4).map((c) => `${c}: ${rec[c] ?? ""}`).join("<br>");
+      const label = cols.slice(0, 4).map((c) => html`${c}: ${rec[c]}<br>`);
       return { lat: parseFloat(rec[geo.lat]), lon: parseFloat(rec[geo.lon]), label };
     }).filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lon) && Math.abs(p.lat) <= 90 && Math.abs(p.lon) <= 180);
     leafletMap("geo-map", pts);
@@ -889,17 +908,17 @@ function renderGenericAnalysis(d) {
     decision_id: d.decision_id,
   };
   $("narrative").textContent = d.narrative;
-  $("chips").innerHTML =
-    `<span class="chip">metric <b>${s.value_field}</b></span>` +
-    `<span class="chip">trend <b>${s.trend_direction}</b></span>` +
-    (d.resource_count > 1 ? `<span class="chip">datasets <b>${d.resource_count}</b></span>` : "") +
-    pct(s.mom_change_pct, "MoM") + pct(s.yoy_change_pct, "YoY") +
-    (d.truncated ? `<span class="chip" title="Large datasets are sampled at a row cap">sampled</span>` : "") +
-    `<span class="chip ${d.human_review_required ? "review-yes" : "review-no"}">
-       human review ${d.human_review_required ? "required" : "not required"}</span>`;
+  put($("chips"),
+    html`<span class="chip">metric <b>${s.value_field}</b></span>`,
+    html`<span class="chip">trend <b>${s.trend_direction}</b></span>`,
+    d.resource_count > 1 ? html`<span class="chip">datasets <b>${d.resource_count}</b></span>` : "",
+    pct(s.mom_change_pct, "MoM"), pct(s.yoy_change_pct, "YoY"),
+    d.truncated ? html`<span class="chip" title="Large datasets are sampled at a row cap">sampled</span>` : "",
+    html`<span class="chip ${d.human_review_required ? "review-yes" : "review-no"}">
+       human review ${d.human_review_required ? "required" : "not required"}</span>`);
   renderTrendChart();
-  $("gov").innerHTML = `Decision <a href="/decisions/${d.decision_id}"><code>${d.decision_id}</code></a>
-    · model <code>${d.model_used}</code> · generic trend (${currentPortal})`;
+  put($("gov"), html`Decision <a href="/decisions/${d.decision_id}"><code>${d.decision_id}</code></a>
+    · model <code>${d.model_used}</code> · generic trend (${currentPortal})`);
   $("answer").scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
@@ -912,18 +931,18 @@ function renderCompare(d) {
   fair.textContent = d.fairness_note || "";
   fair.hidden = !d.fairness_note;
   if (plotlyOK) renderComparePlotly($("cmp-holder"), d.series);
-  else $("cmp-holder").innerHTML = compareSVG(d.series);
+  else put($("cmp-holder"), compareSVG(d.series));
   renderRegionMap(d.series);
-  $("cmp-legend").innerHTML = d.series.map((s, i) => {
+  put($("cmp-legend"), d.series.map((s, i) => {
     const yoy = s.yoy_change_pct === null ? "" :
       ` ${s.yoy_change_pct >= 0 ? "▲" : "▼"}${Math.abs(s.yoy_change_pct)}% YoY`;
-    return `<button type="button" class="hit" data-region="${s.region}"
+    return html`<button type="button" class="hit" data-region="${s.region}"
       data-tip="Filter to ${s.region}" aria-label="Filter to ${s.region}">
       <span class="sw" style="background:${SERIES_COLORS[i % 5]}"></span>
       ${s.region} ${s.total.toLocaleString()}${yoy}</button>`;
-  }).join("");
-  $("cmp-gov").innerHTML = `Decision <a href="/decisions/${d.decision_id}"><code>${d.decision_id}</code></a>
-    · model <code>${d.model_used}</code>`;
+  }));
+  put($("cmp-gov"), html`Decision <a href="/decisions/${d.decision_id}"><code>${d.decision_id}</code></a>
+    · model <code>${d.model_used}</code>`);
 }
 
 function renderError(status, body) {
@@ -933,12 +952,13 @@ function renderError(status, body) {
   if (status === 404 && body.detail?.valid_values) {
     $("error-msg").textContent = body.detail.message;
     const vv = body.detail.valid_values;
-    $("error-hint").textContent = vv.regions
+    $("error-hint").textContent = vv.regions && $("ask-form").elements.region.value.trim()
       ? "Try a region like " + vv.regions.slice(0, 8).join(", ") + "."
       : "Try an offence like " + (vv.offenses || []).slice(0, 8).join(", ") + ".";
   } else {
     $("error-msg").textContent = `Request failed (${status}).`;
-    $("error-hint").textContent = typeof body.detail === "string" ? body.detail : "";
+    const why = Array.isArray(body.detail) ? body.detail[0]?.msg : body.detail;
+    $("error-hint").textContent = typeof why === "string" ? why : "";
   }
 }
 
@@ -952,43 +972,43 @@ function integrityChip(v) {
   if (v.valid) {
     const n = v.chained_entries ?? 0;
     const digest = (v.head_hash || "").slice(0, 8);
-    return `<span class="chip verified" title="Each entry carries the hash of the one before it. ${n} entries re-verified; digest ${v.head_hash || "n/a"}.">🔒 audit chain verified${digest ? ` · ${digest}` : ""}</span>`;
+    return html`<span class="chip verified" title="Each entry carries the hash of the one before it. ${n} entries re-verified; digest ${v.head_hash || "n/a"}.">🔒 audit chain verified${digest ? ` · ${digest}` : ""}</span>`;
   }
-  return `<span class="chip tampered" title="${(v.reason || "chain broken").replace(/"/g, "")}">⚠ tamper detected${v.broken_at ? ` at ${v.broken_at}` : ""}</span>`;
+  return html`<span class="chip tampered" title="${v.reason || "chain broken"}">⚠ tamper detected${v.broken_at ? ` at ${v.broken_at}` : ""}</span>`;
 }
 
 async function refreshAudit() {
   const rows = await (await fetch("/decisions?limit=10")).json();
   if (rows.length) {
-    $("audit-body").innerHTML = rows.reverse().map((e) => `<tr>
+    put($("audit-body"), rows.reverse().map((e) => html`<tr>
       <td><a href="/decisions/${e.decision_id}"><code>${e.decision_id}</code></a></td>
       <td>${e.timestamp.slice(0, 16).replace("T", " ")}</td>
       <td>${e.model_name}</td>
       <td>${e.input_summary}</td>
       <td>${auditFaithfulness(e)}</td>
-      <td>${e.human_review_required ? "⚠ required" : "—"}</td></tr>`).join("");
+      <td>${e.human_review_required ? "⚠ required" : "—"}</td></tr>`));
   }
   const s = await (await fetch("/governance/summary")).json();
   if (s.total_decisions) {
     const risks = Object.entries(s.by_risk_category || {}).map(([k, v]) => `${k} ${v}`).join(", ");
     const models = Object.entries(s.by_model || {})
       .map(([k, v]) => `${k.split(" ")[0]} ${v}`).join(", ");
-    $("gov-panel").innerHTML =
-      integrityChip(await fetchVerify()) +
-      `<span class="chip">decisions <b>${s.total_decisions}</b></span>` +
-      `<span class="chip">review rate <b>${Math.round((s.human_review_rate ?? 0) * 100)}%</b></span>` +
-      `<span class="chip">reviews recorded <b>${s.reviews_recorded ?? 0}</b></span>` +
-      `<span class="chip ${s.outstanding_reviews ? "review-yes" : "review-no"}">` +
-        `outstanding <b>${s.outstanding_reviews ?? 0}</b></span>` +
-      `<span class="chip">risk: ${risks}</span>` +
-      `<span class="chip">models: ${models}</span>`;
+    put($("gov-panel"),
+      integrityChip(await fetchVerify()),
+      html`<span class="chip">decisions <b>${s.total_decisions}</b></span>`,
+      html`<span class="chip">review rate <b>${Math.round((s.human_review_rate ?? 0) * 100)}%</b></span>`,
+      html`<span class="chip">reviews recorded <b>${s.reviews_recorded ?? 0}</b></span>`,
+      html`<span class="chip ${s.outstanding_reviews ? "review-yes" : "review-no"}">
+        outstanding <b>${s.outstanding_reviews ?? 0}</b></span>`,
+      html`<span class="chip">risk: ${risks}</span>`,
+      html`<span class="chip">models: ${models}</span>`);
   }
 }
 
-async function post(path, payload) {
+async function post(path, payload, headers = {}) {
   const r = await fetch(path, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify(payload),
   });
   return { ok: r.ok, status: r.status, body: await r.json() };
@@ -1008,16 +1028,15 @@ function applySourceHints() {
   const src = $("source-select").value;
   const h = SOURCE_HINTS[src] || SOURCE_HINTS.sa;
   $("ask-form").elements.offense.placeholder = h.placeholder;
-  $("offense-options").innerHTML = h.offenses.map((o) => `<option>${o}</option>`).join("");
-  $("region-options").innerHTML = h.regions.map((o) => `<option>${o}</option>`).join("");
+  put($("offense-options"), h.offenses.map((o) => html`<option>${o}</option>`));
+  put($("region-options"), h.regions.map((o) => html`<option>${o}</option>`));
 }
 $("source-select").addEventListener("change", applySourceHints);
 
 async function runAsk() {
   $("ask-btn").disabled = true;
   try {
-    const p = formPayload();
-    const r = await post("/ask", { question: "dashboard query", offense: p.offense, region: p.region, months: p.months, source: p.source });
+    const r = await post("/ask", formPayload());
     r.ok ? renderAnswer(r.body) : renderError(r.status, r.body);
     await refreshAudit();
   } catch {
@@ -1030,8 +1049,8 @@ async function runAsk() {
 async function runCompare() {
   $("cmp-btn").disabled = true;
   try {
-    const p = formPayload();
-    const r = await post("/compare", { question: "dashboard comparison", offense: p.offense, months: p.months, source: p.source });
+    const { offense, months, source } = formPayload();
+    const r = await post("/compare", { offense, months, source });
     r.ok ? renderCompare(r.body) : renderError(r.status, r.body);
     await refreshAudit();
   } catch {
@@ -1050,7 +1069,7 @@ async function runMulti() {
       renderError(0, { detail: "For a multi-step answer, put two or more offences in the offence box, comma-separated (e.g. 'theft, robbery, fraud')." });
       return;
     }
-    const r = await post("/ask/multi", { question: "dashboard multi-step", offenses, region: p.region, months: p.months, source: p.source });
+    const r = await post("/ask/multi", { offenses, region: p.region, months: p.months, source: p.source });
     r.ok ? renderMultiStep(r.body) : renderError(r.status, r.body);
     await refreshAudit();
   } catch {
@@ -1067,22 +1086,22 @@ function renderMultiStep(d) {
   $("answer").hidden = false;
   setPanelMode("preview");
   $("narrative").textContent = d.synthesis;
-  $("chips").innerHTML =
-    `<span class="chip">steps <b>${d.steps.length}</b></span>` +
-    `<span class="chip ${d.human_review_required ? "review-yes" : "review-no"}">human review ${d.human_review_required ? "required" : "not required"}</span>` +
-    faithfulnessChip(d.faithfulness_score);
-  const rows = d.steps.map((s) => `<tr>
+  put($("chips"),
+    html`<span class="chip">steps <b>${d.steps.length}</b></span>`,
+    html`<span class="chip ${d.human_review_required ? "review-yes" : "review-no"}">human review ${d.human_review_required ? "required" : "not required"}</span>`,
+    faithfulnessChip(d.faithfulness_score));
+  const rows = d.steps.map((s) => html`<tr>
       <td>${s.offense}</td>
       <td><a href="/decisions/${s.decision_id}"><code>${s.decision_id}</code></a></td>
       <td>${s.total_offences.toLocaleString()}</td>
       <td>${s.trend_direction}</td>
-      <td>${s.human_review_required ? "⚠ required" : "—"}</td></tr>`).join("");
-  $("extra-holder").innerHTML =
-    `<h2>Decision tree <span class="h2-sub">parent <code>${d.decision_id}</code> → ${d.steps.length} linked sub-decisions, each governed and in the audit chain</span></h2>
+      <td>${s.human_review_required ? "⚠ required" : "—"}</td></tr>`);
+  put($("extra-holder"),
+    html`<h2>Decision tree <span class="h2-sub">parent <code>${d.decision_id}</code> → ${d.steps.length} linked sub-decisions, each governed and in the audit chain</span></h2>
      <table class="tree"><thead><tr><th>Offence</th><th>Decision</th><th>Total</th><th>Trend</th><th>Review</th></tr></thead>
-     <tbody>${rows}</tbody></table>`;
-  $("gov").innerHTML = `Composite decision <a href="/decisions/${d.decision_id}"><code>${d.decision_id}</code></a>
-    · model <code>${d.model_used}</code> · source: ${d.data_source}`;
+     <tbody>${rows}</tbody></table>`);
+  put($("gov"), html`Composite decision <a href="/decisions/${d.decision_id}"><code>${d.decision_id}</code></a>
+    · model <code>${d.model_used}</code> · source: ${d.data_source}`);
 }
 
 $("ask-form").addEventListener("submit", (ev) => { ev.preventDefault(); runAsk(); });
@@ -1099,13 +1118,14 @@ $("rv-submit").addEventListener("click", async () => {
     override_reason: $("rv-reason").value.trim() || null,
     note: null,
   };
-  const r = await post(`/decisions/${lastAnswer.decision_id}/review`, payload);
+  const r = await post(`/decisions/${lastAnswer.decision_id}/review`, payload,
+    { "X-API-Key": $("rv-key").value });
   if (r.ok) {
     $("rv-msg").textContent = `Review recorded — ${r.body.decision_id}.`;
     await refreshAudit();
   } else {
-    $("rv-msg").textContent = r.status === 422
-      ? "An override needs a reason." : `Failed (${r.status}).`;
+    $("rv-msg").textContent = r.status === 401 ? "That key isn't right."
+      : r.status === 422 ? "An override needs a reason." : `Failed (${r.status}).`;
   }
 });
 
@@ -1176,39 +1196,39 @@ function autorunFromURL() {
 
 // data.sa.gov.au catalogue explorer
 function renderDatasetList(list) {
-  if (!list.length) { $("ds-results").innerHTML = '<p class="hint">No datasets found.</p>'; return; }
-  const items = list.map((d) => `
+  if (!list.length) { put($("ds-results"), html`<p class="hint">No datasets found.</p>`); return; }
+  const items = list.map((d) => html`
     <div class="ds-item">
       <div><b>${d.title}</b> <span class="hint">· ${d.organisation}</span></div>
-      <div class="hint">${d.notes || ""}</div>
+      <div class="hint">${d.notes}</div>
       <div class="ds-res">${
-        d.datastore_resources.map((r) => {
+        !d.datastore_resources.length ? html`<span class="hint">no previewable table</span>`
+        : d.datastore_resources.map((r) => {
           const rt = `${d.title} — ${r.name}`;
-          return `<span class="ds-res-row">
+          return html`<span class="ds-res-row">
             <input type="checkbox" class="ds-sel" data-res="${r.id}" data-title="${rt}" aria-label="Select ${rt}">
             <button type="button" class="hit" data-res="${r.id}" data-title="${rt}">${r.name} (${r.format})</button>
           </span>`;
-        }).join("")
-        || '<span class="hint">no previewable table</span>'
+        })
       }</div>
-    </div>`).join("");
-  $("ds-results").innerHTML =
-    `<div id="ds-selbar">
+    </div>`);
+  put($("ds-results"),
+    html`<div id="ds-selbar">
        <button type="button" id="ds-analyse-sel" disabled>Analyse selected (0)</button>
        <span class="hint">tick two or more datasets to combine them into one trend; click a name to preview</span>
-     </div>` + items;
+     </div>`, items);
 }
 
 async function searchDatasets(q, portal) {
   currentPortal = portal || "sa";
-  $("ds-results").innerHTML = '<p class="hint">Searching…</p>';
+  put($("ds-results"), html`<p class="hint">Searching…</p>`);
   $("ds-status").textContent = "";
   try {
     const r = await fetch(`/datasets?q=${encodeURIComponent(q)}&limit=15&portal=${currentPortal}`);
     if (!r.ok) throw new Error(r.status);
     renderDatasetList(await r.json());
   } catch {
-    $("ds-results").innerHTML = '<p class="err">That catalogue is unavailable right now.</p>';
+    put($("ds-results"), html`<p class="err">That catalogue is unavailable right now.</p>`);
   }
 }
 
@@ -1222,7 +1242,7 @@ async function previewResource(resId, title) {
     $("ds-status").textContent = "";
     await refreshAudit();
   } catch {
-    $("ds-status").innerHTML = '<span class="err">Preview unavailable.</span>';
+    put($("ds-status"), html`<span class="err">Preview unavailable.</span>`);
   }
 }
 
@@ -1268,11 +1288,11 @@ async function analyseSelected(ids, title) {
       renderGenericAnalysis(d);
       $("ds-status").textContent = "";
     } else {
-      $("ds-status").innerHTML = `<span class="err">Can't trend the selection — ${d.reason}</span>`;
+      put($("ds-status"), html`<span class="err">Can't trend the selection — ${d.reason}</span>`);
     }
     await refreshAudit();
   } catch {
-    $("ds-status").innerHTML = '<span class="err">Analysis unavailable.</span>';
+    put($("ds-status"), html`<span class="err">Analysis unavailable.</span>`);
   }
 }
 
@@ -1321,62 +1341,61 @@ $("mode-explore").addEventListener("click", () => setMode("explore"));
 async function loadGovArtifacts() {
   try {
     const reg = await (await fetch("/governance/register")).json();
-    $("gov-register").innerHTML = reg.use_cases.length
-      ? `<table><thead><tr><th>Use case</th><th>Decisions</th><th>Risk</th>
+    put($("gov-register"), reg.use_cases.length
+      ? html`<table><thead><tr><th>Use case</th><th>Decisions</th><th>Risk</th>
            <th>Review rate</th><th>Accountable reviewers</th></tr></thead><tbody>${
-          reg.use_cases.map((u) => `<tr><td>${u.use_case}</td><td>${u.decisions}</td>
+          reg.use_cases.map((u) => html`<tr><td>${u.use_case}</td><td>${u.decisions}</td>
             <td>${Object.entries(u.risk_categories).map(([k, v]) => `${k} ${v}`).join(", ")}</td>
             <td>${Math.round((u.human_review_rate ?? 0) * 100)}%</td>
-            <td>${u.accountable_reviewers.join(", ") || "—"}</td></tr>`).join("")
+            <td>${u.accountable_reviewers.join(", ") || "—"}</td></tr>`)
         }</tbody></table>`
-      : '<p class="hint">No use cases logged yet — ask something.</p>';
+      : html`<p class="hint">No use cases logged yet — ask something.</p>`);
     const ts = await (await fetch("/governance/transparency")).json();
-    const esc = (s) => String(s).replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]));
     const list = (xs) => xs.length
-      ? `<ul>${xs.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`
-      : "<p>None recorded yet.</p>";
+      ? html`<ul>${xs.map((x) => html`<li>${x}</li>`)}</ul>`
+      : html`<p>None recorded yet.</p>`;
     const risks = Object.entries(ts.risk_tiers).map(([k, v]) => `${k}: ${v}`).join(", ");
-    $("gov-transparency").innerHTML = `<div class="gov-statement">
-      <p><b>Agency:</b> ${esc(ts.agency)}</p>
-      <p><b>Accountable official:</b> ${esc(ts.accountable_official)}</p>
-      <p><b>Policy basis:</b> ${esc(ts.policy)}; mandatory requirements from 15 June 2026.</p>
+    put($("gov-transparency"), html`<div class="gov-statement">
+      <p><b>Agency:</b> ${ts.agency}</p>
+      <p><b>Accountable official:</b> ${ts.accountable_official}</p>
+      <p><b>Policy basis:</b> ${ts.policy}; mandatory requirements from 15 June 2026.</p>
       <h3>What AI we use</h3>${list(ts.ai_systems)}
       <h3>What we use it for</h3>${list(ts.purposes)}
       <h3>What data informs it</h3>${list(ts.data_sources)}
       <h3>Risk classification (EU AI Act tiers)</h3><p>${risks || "None recorded yet"}.</p>
-      <h3>Human oversight</h3><p>${esc(ts.human_oversight)}</p>
-      ${ts.fairness ? `<h3>Fairness</h3><p>${esc(ts.fairness)}</p>` : ""}
-      <h3>Public access and accountability</h3><p>${esc(ts.public_access)}</p>
-    </div>`;
+      <h3>Human oversight</h3><p>${ts.human_oversight}</p>
+      ${ts.fairness ? html`<h3>Fairness</h3><p>${ts.fairness}</p>` : ""}
+      <h3>Public access and accountability</h3><p>${ts.public_access}</p>
+    </div>`);
     const mc = await (await fetch("/governance/model-card")).json();
     const ev = mc.narrative_eval || {};
-    $("gov-model-card").innerHTML = `<div class="gov-statement">
-      <p><b>${esc(mc.name)} v${esc(mc.version)}</b> — ${esc(mc.intended_use)}</p>
+    put($("gov-model-card"), html`<div class="gov-statement">
+      <p><b>${mc.name} v${mc.version}</b> — ${mc.intended_use}</p>
       <h3>Components</h3><ul>${mc.components.map((c) =>
-        `<li><b>${esc(c.name)}</b> (${esc(c.type)}) — ${esc(c.role)}</li>`).join("")}</ul>
+        html`<li><b>${c.name}</b> (${c.type}) — ${c.role}</li>`)}</ul>
       <h3>Narrative faithfulness eval</h3>
-      <p>${esc(ev.method || "")} ${esc(ev.on_failure || "")}</p>
+      <p>${ev.method} ${ev.on_failure}</p>
       <p>Decisions evaluated: <b>${ev.decisions_evaluated ?? 0}</b>
         · mean faithfulness: <b>${ev.mean_faithfulness ?? "n/a"}</b>
         · fallbacks to template: <b>${ev.fallbacks_to_template ?? 0}</b></p>
       <h3>Limitations</h3>${list(mc.limitations)}
-    </div>`;
+    </div>`);
     const ia = await (await fetch("/governance/impact-assessment")).json();
-    $("gov-impact").innerHTML = ia.use_cases.length
-      ? `<p class="hint">Mandatory under DTA Policy v2.0 from ${esc(ia.mandatory_from)}.</p>`
-        + ia.use_cases.map((u) => `<div class="gov-statement">
-          <h3>${esc(u.use_case)} <span class="hint">(${esc(u.risk_category)} risk · ${u.decisions} decisions)</span></h3>
-          <p><b>Affected groups:</b> ${u.affected_groups.map(esc).join(", ")}</p>
-          <p><b>Benefits:</b> ${esc(u.benefits)}</p>
+    put($("gov-impact"), ...(ia.use_cases.length
+      ? [html`<p class="hint">Mandatory under DTA Policy v2.0 from ${ia.mandatory_from}.</p>`,
+        ia.use_cases.map((u) => html`<div class="gov-statement">
+          <h3>${u.use_case} <span class="hint">(${u.risk_category} risk · ${u.decisions} decisions)</span></h3>
+          <p><b>Affected groups:</b> ${u.affected_groups.join(", ")}</p>
+          <p><b>Benefits:</b> ${u.benefits}</p>
           <p><b>Risks</b></p>${list(u.risks)}
           <p><b>Mitigations</b></p>${list(u.mitigations)}
-          <p><b>Human oversight:</b> ${esc(u.human_oversight)}</p>
-          <p><b>Fairness:</b> ${esc(u.fairness_considerations)}</p>
-          <p><b>Residual risk:</b> ${esc(u.residual_risk)}</p>
-        </div>`).join("")
-      : '<p class="hint">No in-scope AI use cases recorded yet — ask something.</p>';
+          <p><b>Human oversight:</b> ${u.human_oversight}</p>
+          <p><b>Fairness:</b> ${u.fairness_considerations}</p>
+          <p><b>Residual risk:</b> ${u.residual_risk}</p>
+        </div>`)]
+      : [html`<p class="hint">No in-scope AI use cases recorded yet — ask something.</p>`]));
   } catch {
-    $("gov-register").innerHTML = '<p class="err">Couldn’t load governance artifacts.</p>';
+    put($("gov-register"), html`<p class="err">Couldn’t load governance artifacts.</p>`);
   }
 }
 $("gov-details").addEventListener("toggle", () => {

@@ -47,6 +47,18 @@ def test_keys_are_independent():
     assert limiter.check("a") is not None
 
 
+def test_a_costly_hit_waits_until_enough_slots_are_free():
+    clock = FakeClock()
+    limiter = RateLimiter(limit=3, window_seconds=60, now=clock)
+    assert limiter.check("a") is None
+    clock.t += 10
+    assert limiter.check("a", cost=2) is None
+    assert limiter.check("a", cost=2) == 60.0  # one slot frees in 50 seconds, two in 60
+    clock.t += 50
+    assert limiter.check("a") is None
+    assert limiter.check("b", cost=4) == 60.0  # more than the limit is never allowed
+
+
 def test_zero_limit_disables():
     limiter = RateLimiter(limit=0, window_seconds=60, now=FakeClock())
     assert all(limiter.check("a") is None for _ in range(100))

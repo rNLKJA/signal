@@ -10,16 +10,15 @@ Endpoints:
   POST /ask                    — ask the analyst; response carries the decision_id
   POST /compare                — one offence scope across SA regions
   GET  /decisions              — read back the audit trail (the governance log, live)
-  GET  /decisions/{decision_id} — resolve one decision_id to its full audit entry
-  POST /decisions/{decision_id}/review — record a human review/override of a decision
+  GET  /decisions/{decision_id} — resolve one decision_id to its published audit entry
+  POST /decisions/{decision_id}/review — record a human review/override (needs the API key)
   GET  /governance/summary     — aggregate governance posture (review rate, risk tiers)
   GET  /governance/register    — DTA-style register of in-scope AI use cases
   GET  /governance/transparency — DTA-style AI transparency statement, generated from the log
   GET  /governance/model-card  — analyst model card with live narrative-faithfulness results
   GET  /governance/impact-assessment — DTA-style AI use-case impact assessment, from the log
-  GET  /datasets               — search the data.sa.gov.au catalogue
-  GET  /datasets/{name}        — metadata for one data.sa dataset
-  GET  /resources/{id}/preview — preview a datastore resource (audit-logged)
+  GET  /datasets, /datasets/{name}, /resources/… — open-data explorer, off unless
+                                 SIGNAL_EXPLORER=1
 
 Run locally:
     uvicorn signalkit.api:app --reload
@@ -27,21 +26,34 @@ Run locally:
 The /decisions endpoint is deliberately public in this product: the point of
 Signal is that every AI-assisted answer is traceable, so the audit trail is
 part of the user-facing surface, not a hidden ops file.
+
+What is published is a copy without anything a visitor or reviewer typed freely (see
+signalkit/analyst/public_view.py). A visitor's question is dropped here, at the
+edge: it isn't logged, and the model never sees it.
 """
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import csv
+import hashlib
+import hmac
 import io
+import ipaddress
 import os
+import re
 from pathlib import Path
+from typing import Annotated
 
-from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 import signalkit
 from signalkit.analyst.core import (
+    MAX_QUESTION,
     AnalyseRequest,
     Analyst,
     AnalystQuery,
@@ -50,32 +62,133 @@ from signalkit.analyst.core import (
     NoDataError,
     ReviewRequest,
 )
+from signalkit.analyst.public_view import public_view
 from signalkit.data import catalogue
 from signalkit.data.sa_crime import DataUnavailable, snapshot_meta
 from signalkit.ratelimit import RateLimiter
 
 DASHBOARD_PATH = Path(__file__).parent / "static" / "index.html"
 
+# Free text in an address, such as a dataset's title.
+Text = Annotated[str, Query(max_length=MAX_QUESTION)]
+
+# How many questions one visitor can ask in an hour.
+DEFAULT_VISITOR_LIMIT = 60
+
+# A visitor's first few in an hour are always answered. The rest come out of a number
+# all visitors share, which slows how fast anyone can fill the audit log. Without the
+# first few, a handful of people could use up that number and shut everyone else out.
+FIRST_QUESTIONS = 10
+DEFAULT_SHARED_LIMIT = 300
+
+# The longest request accepted, in bytes, and how many seconds it may take to arrive.
+# The longest real one is well under half this.
+MAX_REQUEST = 20_000
+MAX_WAIT = 10
+
+# The two libraries the page loads, each pinned to one version's folder.
+LEAFLET = "https://unpkg.com/leaflet@1.9.4/"
+PLOTLY = "https://cdn.jsdelivr.net/npm/plotly.js-basic-dist-min@3.6.0/"
+
 
 def _client_key(request: Request) -> str:
-    """Identify the caller. Behind Modal's proxy the real address arrives
-    in X-Forwarded-For; fall back to the socket peer locally."""
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+    """Identify the caller for the per-visitor limit.
+
+    Modal puts the visitor's address here. The X-Forwarded-For header is never read,
+    because a visitor can write anything in it. One home often holds a whole /56 block
+    of IPv6 addresses, so the block counts as one visitor."""
+    host = request.client.host if request.client else "unknown"
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    if address.version == 4:
+        return host
+    if address.ipv4_mapped:  # an IPv4 visitor, written the IPv6 way
+        return str(address.ipv4_mapped)
+    return str(ipaddress.ip_network(f"{host}/56", strict=False))
 
 
 def _require_api_key(request: Request) -> None:
-    """Optional auth gate. If SIGNAL_API_KEY is set, privileged endpoints require
-    a matching X-API-Key header. Unset (the public demo) leaves them open, so the
-    demo is unaffected while a real deployment can lock the privileged actions."""
+    """Reviews are an official act, so they are closed until SIGNAL_API_KEY is set,
+    and then need a matching X-API-Key header."""
     required = os.environ.get("SIGNAL_API_KEY")
-    if required and request.headers.get("x-api-key") != required:
+    if not required:
+        raise HTTPException(status_code=403, detail="Reviews are closed on this deployment.")
+    given = request.headers.get("x-api-key", "")
+    if not hmac.compare_digest(given.encode(), required.encode()):
         raise HTTPException(status_code=401, detail="A valid X-API-Key is required.")
 
 
-def create_app(analyst: Analyst | None = None, rate_limiter: RateLimiter | None = None) -> FastAPI:
+def _explorer_on() -> bool:
+    return os.environ.get("SIGNAL_EXPLORER") == "1"
+
+
+def _require_explorer() -> None:
+    if not _explorer_on():
+        raise HTTPException(status_code=404, detail="The open-data explorer is switched off.")
+
+
+def _content_security_policy(page: str) -> str:
+    """Tell the browser which scripts may run on the dashboard: Signal's own, known by
+    its fingerprint, and the two chart libraries. A script planted in any piece of
+    data is refused even if the page forgot to escape it."""
+    own = " ".join(
+        "'sha256-" + base64.b64encode(hashlib.sha256(body.encode()).digest()).decode() + "'"
+        for body in re.findall(r"<script>(.*?)</script>", page, re.DOTALL)
+    )
+    return "; ".join([
+        "default-src 'none'",
+        f"script-src {own} {LEAFLET} {PLOTLY}",
+        f"style-src 'unsafe-inline' {LEAFLET}",
+        f"img-src 'self' data: blob: https://*.tile.openstreetmap.org {LEAFLET}",
+        "connect-src 'self'",
+        "form-action 'self'",
+        "base-uri 'none'",
+    ])
+
+
+class SmallRequests:
+    """Refuse a request over MAX_REQUEST bytes, or one that takes over MAX_WAIT seconds
+    to arrive. This counts what arrives, because a request can leave out how long it is."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        parts = []
+
+        async def collect() -> int:
+            size, more = 0, True
+            while more and size <= MAX_REQUEST:
+                parts.append(await receive())
+                size += len(parts[-1].get("body", b""))
+                more = parts[-1].get("more_body", False)
+            return size
+
+        refusal = None
+        try:
+            if await asyncio.wait_for(collect(), MAX_WAIT) > MAX_REQUEST:
+                refusal = JSONResponse({"detail": "That request is too long."}, status_code=413)
+        except asyncio.TimeoutError:
+            refusal = JSONResponse({"detail": "That request took too long."}, status_code=408)
+        if refusal:
+            return await refusal(scope, receive, send)
+
+        async def replay():
+            return parts.pop(0) if parts else await receive()
+
+        await self.app(scope, replay, send)
+
+
+def create_app(
+    analyst: Analyst | None = None,
+    rate_limiter: RateLimiter | None = None,
+    shared_limiter: RateLimiter | None = None,
+    visitor_limiter: RateLimiter | None = None,
+) -> FastAPI:
     app = FastAPI(
         title="Signal",
         version=signalkit.__version__,
@@ -87,13 +200,37 @@ def create_app(analyst: Analyst | None = None, rate_limiter: RateLimiter | None 
     )
     app.state.analyst = analyst or Analyst()
     app.state.rate_limiter = rate_limiter or RateLimiter()
+    app.state.shared_limiter = shared_limiter or RateLimiter(
+        limit=int(os.environ.get("SIGNAL_SHARED_LIMIT", DEFAULT_SHARED_LIMIT)),
+        window_seconds=60 * 60,
+    )
+    app.state.visitor_limiter = visitor_limiter or RateLimiter(
+        limit=int(os.environ.get("SIGNAL_VISITOR_LIMIT", DEFAULT_VISITOR_LIMIT)),
+        window_seconds=60 * 60,
+    )
+    app.state.first_limiter = RateLimiter(limit=FIRST_QUESTIONS, window_seconds=60 * 60)
+    app.add_middleware(SmallRequests)
     app.add_middleware(GZipMiddleware, minimum_size=1000)
+
+    @app.middleware("http")
+    async def no_type_guessing(request: Request, call_next) -> Response:
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
+    @app.exception_handler(RequestValidationError)
+    async def say_what_is_wrong(request: Request, error: RequestValidationError) -> JSONResponse:
+        """Name the field and the rule. FastAPI's own reply also repeats what was sent."""
+        detail = [{key: e[key] for key in ("type", "loc", "msg")} for e in error.errors()]
+        return JSONResponse({"detail": detail}, status_code=422)
 
     @app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse, include_in_schema=False)
     def dashboard(response: Response) -> str:
         # The page only changes on deploy; let browsers keep it for 5 minutes.
+        page = DASHBOARD_PATH.read_text(encoding="utf-8")
         response.headers["Cache-Control"] = "public, max-age=300"
-        return DASHBOARD_PATH.read_text(encoding="utf-8")
+        response.headers["Content-Security-Policy"] = _content_security_policy(page)
+        return page
 
     @app.get("/api")
     def index() -> dict:
@@ -109,26 +246,38 @@ def create_app(analyst: Analyst | None = None, rate_limiter: RateLimiter | None 
             "docs": "/docs",
             "endpoints": ["/health", "/ask (POST)", "/decisions"],
             "data": data,
+            "features": {
+                "reviews": bool(os.environ.get("SIGNAL_API_KEY")),
+                "explorer": _explorer_on(),
+            },
         }
 
     @app.get("/health")
     def health() -> dict:
         return {"status": "ok", "version": signalkit.__version__}
 
-    def _enforce_rate_limit(request: Request, response: Response) -> None:
+    def _seconds_to_wait(key: str, questions: int) -> float | None:
+        """How long until these questions can be asked, or None if they can be asked now."""
+        # The visitor's own limits come first, so what they refuse isn't taken from the rest.
+        for limiter in (app.state.rate_limiter, app.state.visitor_limiter):
+            wait = limiter.check(key, questions)
+            if wait is not None:
+                return wait
+        if app.state.first_limiter.check(key, questions) is None:
+            return None
+        return app.state.shared_limiter.check("all", questions)
+
+    def _enforce_rate_limit(request: Request, response: Response, questions: int = 1) -> None:
         limiter = app.state.rate_limiter
         key = _client_key(request)
-        # Operational visibility (Modal logs): who is the limiter keying on,
-        # and which container served this? Diagnoses proxy/scale-out effects.
-        print(
-            f"rate-limit key={key} remaining={limiter.remaining(key)} "
-            f"container={os.environ.get('MODAL_TASK_ID', 'local')}"
-        )
-        retry_after = limiter.check(key)
+        retry_after = _seconds_to_wait(key, questions)
         if retry_after is not None:
+            wait = f"{retry_after} seconds"
+            if retry_after >= 120:
+                wait = f"about {round(retry_after / 60)} minutes"
             raise HTTPException(
                 status_code=429,
-                detail=f"Rate limit reached. Try again in {retry_after} seconds.",
+                detail=f"Rate limit reached. Try again in {wait}.",
                 headers={"Retry-After": str(int(retry_after) + 1)},
             )
         response.headers["X-RateLimit-Limit"] = str(limiter.limit)
@@ -138,7 +287,7 @@ def create_app(analyst: Analyst | None = None, rate_limiter: RateLimiter | None 
     def ask(query: AnalystQuery, request: Request, response: Response) -> dict:
         _enforce_rate_limit(request, response)
         try:
-            answer = app.state.analyst.ask(query)
+            answer = app.state.analyst.ask(query.model_copy(update={"question": ""}))
         except NoDataError as e:
             raise HTTPException(
                 status_code=404,
@@ -152,7 +301,7 @@ def create_app(analyst: Analyst | None = None, rate_limiter: RateLimiter | None 
     def compare(query: CompareQuery, request: Request, response: Response) -> dict:
         _enforce_rate_limit(request, response)
         try:
-            result = app.state.analyst.compare(query)
+            result = app.state.analyst.compare(query.model_copy(update={"question": ""}))
         except NoDataError as e:
             raise HTTPException(
                 status_code=404,
@@ -165,9 +314,9 @@ def create_app(analyst: Analyst | None = None, rate_limiter: RateLimiter | None 
     @app.post("/ask/multi")
     def ask_multi(query: MultiQuery, request: Request, response: Response) -> dict:
         """A compound question answered as a traceable tree of linked sub-decisions."""
-        _enforce_rate_limit(request, response)
+        _enforce_rate_limit(request, response, questions=len(query.offenses))
         try:
-            result = app.state.analyst.ask_multi(query)
+            result = app.state.analyst.ask_multi(query.model_copy(update={"question": ""}))
         except NoDataError as e:
             raise HTTPException(
                 status_code=404,
@@ -180,7 +329,7 @@ def create_app(analyst: Analyst | None = None, rate_limiter: RateLimiter | None 
     @app.get("/decisions")
     def decisions(limit: int = Query(default=20, ge=1, le=100)) -> list[dict]:
         entries = app.state.analyst.recent_decisions(limit)
-        return [e.model_dump(mode="json") for e in entries]
+        return [public_view(e).model_dump(mode="json") for e in entries]
 
     @app.get("/decisions/verify")
     def verify_decisions() -> dict:
@@ -196,9 +345,9 @@ def create_app(analyst: Analyst | None = None, rate_limiter: RateLimiter | None 
         if entry is None:
             raise HTTPException(
                 status_code=404,
-                detail=f"No decision '{decision_id}' in the audit log.",
+                detail="No such decision in the audit log.",
             )
-        return entry.model_dump(mode="json")
+        return public_view(entry).model_dump(mode="json")
 
     @app.post("/decisions/{decision_id}/review")
     def record_review(decision_id: str, review: ReviewRequest, request: Request) -> dict:
@@ -207,9 +356,9 @@ def create_app(analyst: Analyst | None = None, rate_limiter: RateLimiter | None 
         if entry is None:
             raise HTTPException(
                 status_code=404,
-                detail=f"No decision '{decision_id}' in the audit log.",
+                detail="No such decision in the audit log.",
             )
-        return entry.model_dump(mode="json")
+        return public_view(entry).model_dump(mode="json")
 
     @app.get("/governance/summary")
     def governance_summary() -> dict:
@@ -253,15 +402,15 @@ def create_app(analyst: Analyst | None = None, rate_limiter: RateLimiter | None 
             "model_output_summary", "data_sources", "confidence_score",
             "human_review_required", "human_reviewer", "override_applied",
             "override_reason", "reviews_decision_id", "risk_category",
-            "legislative_basis", "tags",
+            "legislative_basis", "tags", "withheld",
         ]
         buf = io.StringIO()
         writer = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
         writer.writeheader()
         for entry in app.state.analyst.recent_decisions(limit):
-            row = entry.model_dump(mode="json")
-            row["data_sources"] = "; ".join(row.get("data_sources") or [])
-            row["tags"] = "; ".join(row.get("tags") or [])
+            row = public_view(entry).model_dump(mode="json")
+            for field in ("data_sources", "tags", "withheld"):
+                row[field] = "; ".join(row[field])
             writer.writerow(row)
         return Response(
             content=buf.getvalue(),
@@ -273,14 +422,18 @@ def create_app(analyst: Analyst | None = None, rate_limiter: RateLimiter | None 
     def decisions_ndjson(limit: int = Query(default=1000, ge=1, le=10000)) -> Response:
         """The audit log as newline-delimited JSON — load straight into DuckDB,
         pandas, jq or a log pipeline."""
-        lines = "\n".join(e.model_dump_json() for e in app.state.analyst.recent_decisions(limit))
+        lines = "\n".join(
+            public_view(e).model_dump_json() for e in app.state.analyst.recent_decisions(limit)
+        )
         return Response(
             content=lines + "\n" if lines else "",
             media_type="application/x-ndjson",
             headers={"Content-Disposition": "attachment; filename=signal-decisions.ndjson"},
         )
 
-    # --- data.sa.gov.au catalogue explorer ---
+    # --- data.sa.gov.au catalogue explorer (off unless SIGNAL_EXPLORER=1) ---
+
+    explorer = [Depends(_require_explorer)]
 
     def _check_portal(portal: str) -> None:
         if portal not in catalogue.PORTALS:
@@ -289,9 +442,9 @@ def create_app(analyst: Analyst | None = None, rate_limiter: RateLimiter | None 
                 detail=f"Unknown portal '{portal}'. Choose: {', '.join(catalogue.PORTALS)}.",
             )
 
-    @app.get("/datasets")
+    @app.get("/datasets", dependencies=explorer)
     def datasets(
-        q: str = Query(default=""),
+        q: Text = "",
         limit: int = Query(default=20, ge=1, le=50),
         portal: str = Query(default="sa"),
     ) -> list[dict]:
@@ -301,7 +454,7 @@ def create_app(analyst: Analyst | None = None, rate_limiter: RateLimiter | None 
         except Exception as e:  # the portal is a live external dependency
             raise HTTPException(status_code=502, detail=f"{portal} catalogue unavailable: {e}") from e
 
-    @app.get("/datasets/{name}")
+    @app.get("/datasets/{name}", dependencies=explorer)
     def dataset_detail(name: str, portal: str = Query(default="sa")) -> dict:
         _check_portal(portal)
         try:
@@ -312,10 +465,10 @@ def create_app(analyst: Analyst | None = None, rate_limiter: RateLimiter | None 
             raise HTTPException(status_code=404, detail=f"No dataset '{name}' on {portal}.")
         return info.model_dump()
 
-    @app.get("/resources/{resource_id}/preview")
+    @app.get("/resources/{resource_id}/preview", dependencies=explorer)
     def resource_preview(
         resource_id: str,
-        title: str = Query(default=""),
+        title: Text = "",
         limit: int = Query(default=20, ge=1, le=100),
         portal: str = Query(default="sa"),
     ) -> dict:
@@ -325,12 +478,12 @@ def create_app(analyst: Analyst | None = None, rate_limiter: RateLimiter | None 
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"Preview unavailable: {e}") from e
 
-    @app.get("/resources/{resource_id}/analyse")
+    @app.get("/resources/{resource_id}/analyse", dependencies=explorer)
     def resource_analyse(
         resource_id: str,
-        title: str = Query(default=""),
-        date_field: str = Query(default=""),
-        value_field: str = Query(default=""),
+        title: Text = "",
+        date_field: Text = "",
+        value_field: Text = "",
         portal: str = Query(default="sa"),
     ) -> dict:
         _check_portal(portal)
@@ -341,7 +494,7 @@ def create_app(analyst: Analyst | None = None, rate_limiter: RateLimiter | None 
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"Analysis unavailable: {e}") from e
 
-    @app.post("/resources/analyse")
+    @app.post("/resources/analyse", dependencies=explorer)
     def resources_analyse(req: AnalyseRequest) -> dict:
         _check_portal(req.portal)
         try:

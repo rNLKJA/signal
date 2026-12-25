@@ -8,11 +8,11 @@ Signal is a small product I built to test a different idea: make the compliance 
 
 ## What it does
 
-Signal is a governed analyst over crime data and a governed explorer over open data. You ask it a question, for example how theft is trending in Adelaide over the last eighteen months, and it returns a plain-language summary backed by real numbers: the trend direction and whether that trend is statistically significant, the month-on-month and year-on-year change, the seasonal pattern, a short forecast, the top offence categories, and any months unusual enough to flag for review. It runs over two jurisdictions, South Australia Police and the New York City Police Department, on the same governed path.
+Signal is a governed analyst over crime data and a governed explorer over open data, though the explorer is switched off in the public demo. You ask it a question, for example how theft is trending in Adelaide over the last eighteen months, and it returns a plain-language summary backed by real numbers: the trend direction and whether that trend is statistically significant, the month-on-month and year-on-year change, the seasonal pattern, a short forecast, the top offence categories, and any months unusual enough to flag for review. It runs over two jurisdictions, South Australia Police and the New York City Police Department, on the same governed path.
 
 Beyond the crime data, the same portal behind the SA figures publishes around 1,900 open datasets, so Signal also lets you search and analyse the data.sa.gov.au, data.nsw.gov.au, data.vic.gov.au and NYC Open Data catalogues. Any dataset with a date and a number can be trended, and any dataset with coordinates is plotted on a map. Every one of those lookups is governed too.
 
-Every answer carries a decision id. That id resolves to a full audit entry through a public endpoint, so anyone can trace any answer back to the model that produced it, the data that informed it, and whether a human needs to look. The audit trail is not a hidden log file. It is part of the product you can see and click.
+Every answer carries a decision id. That id resolves to an audit entry through a public endpoint, so anyone can trace any answer back to the model that produced it, the data that informed it, and whether a human needs to look. The audit trail is not a hidden log file. It is part of the product you can see and click. The public copy leaves out a visitor's question and anything a reviewer typed.
 
 ## The design
 
@@ -38,8 +38,8 @@ None of this is decoration. Every one of these figures is computed before the la
 
 The DTA policy does not ask for free text. It asks for specific artifacts, and Signal produces each one from the same log rather than as separate paperwork.
 
-- **Accountable official and use-case owner.** Each entry records who is accountable: the reviewer, the officer, and the agency. These are configured per deployment, so a real agency would see its own names here.
-- **The register of in-scope AI use cases.** The log is the register. A live endpoint rolls it up by use case, so you can see each named use, how many decisions it covers, its risk tier, the share that needed human review, and who the accountable reviewers were. The register is never out of date, because it is computed from the same decisions the product is making.
+- **Accountable official and use-case owner.** The register and the statements name the accountable official and the agency. Both are set once per deployment, so a real agency would see its own names there. When a person reviews an answer, the log also records who did, and the public copy leaves that name out.
+- **The register of in-scope AI use cases.** The log is the register. A live endpoint rolls it up by use case, so you can see each named use, how many decisions it covers, its risk tier, and the share that needed human review. The register is never out of date, because it is computed from the same decisions the product is making.
 - **The AI transparency statement.** Another endpoint generates a transparency statement straight from the log: what AI is in use, what it is used for, what data informs it, the risk classification, the human oversight in place, and how the public can trace any answer. It is generated, not hand-written, so it cannot drift from what the system actually does.
 - **The AI use-case impact assessment.** The policy makes this mandatory by December 2026, and Signal generates it now, one assessment per use case, from the same log. Each one sets out who is affected, the risks, the safeguards in place, the fairness considerations, and the residual risk. The safeguards are not boilerplate: they cite the live numbers, the faithfulness score and how often a result was held for human review, so the assessment reflects what the system is actually doing.
 

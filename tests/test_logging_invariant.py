@@ -53,12 +53,13 @@ def test_compare_logs_exactly_one_and_is_retrievable(client):
     _assert_answer_logged(client, body)
 
 
-def test_review_logs_exactly_one_and_is_retrievable(client):
+def test_review_logs_exactly_one_and_is_retrievable(client, monkeypatch):
+    monkeypatch.setenv("SIGNAL_API_KEY", "secret")
     answer = client.post("/ask", json={"offense": "theft"}).json()
     before = _count(client)
     body = client.post(
         f"/decisions/{answer['decision_id']}/review",
-        json={"reviewer": "officer@agency.gov.au"},
+        json={"reviewer": "officer@agency.gov.au"}, headers={"X-API-Key": "secret"},
     ).json()
     assert _count(client) == before + 1
     _assert_answer_logged(client, body)

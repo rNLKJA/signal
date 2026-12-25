@@ -1,11 +1,13 @@
 """
 signalkit/ratelimit.py
 ======================
-Per-client sliding-window rate limiter for the public /ask endpoint.
+Sliding-window rate limiter for the public answer routes.
 
-/ask is the expensive route: it can trigger LLM spend and every call writes
-an audit entry to the decision Volume. Unthrottled, a single client could
-bloat the log or drain the token budget.
+An answer is expensive: it can trigger LLM spend, and every one writes an audit
+entry to the decision Volume. So several limits use this class: each visitor's own
+and one for all visitors together (signalkit/api.py), and one on paid model calls
+(signalkit/analyst/core.py). Only the last one holds even if a visitor finds a way
+to look like many visitors.
 
 In-process state is intentional: the demo runs as a single container. If
 the app ever scales out, each container enforces its own window, so the
@@ -44,9 +46,9 @@ class RateLimiter:
         self._hits: dict[str, deque[float]] = {}
         self._lock = threading.Lock()
 
-    def check(self, key: str) -> float | None:
-        """Record a hit for ``key``. Returns None if allowed, or the number
-        of seconds until the next slot frees up if the limit is exceeded.
+    def check(self, key: str, cost: int = 1) -> float | None:
+        """Record ``cost`` hits for ``key``. Returns None if allowed, or the number
+        of seconds until enough slots free up if the limit is exceeded.
 
         A limit of 0 or below disables limiting entirely.
         """
@@ -57,12 +59,14 @@ class RateLimiter:
             hits = self._hits.setdefault(key, deque())
             while hits and now - hits[0] >= self.window:
                 hits.popleft()
-            if len(hits) >= self.limit:
-                return round(self.window - (now - hits[0]), 1)
-            hits.append(now)
+            over = len(hits) + cost - self.limit
+            if over > 0:
+                last_to_go = hits[min(over, len(hits)) - 1] if hits else now
+                return round(self.window - (now - last_to_go), 1)
+            hits.extend([now] * cost)
             # Opportunistic cleanup so idle clients don't accumulate forever.
             if len(self._hits) > 10_000:
-                for k in [k for k, v in self._hits.items() if not v]:
+                for k in [k for k, v in self._hits.items() if not v or now - v[-1] >= self.window]:
                     del self._hits[k]
             return None
 
