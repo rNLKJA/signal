@@ -23,6 +23,7 @@ from __future__ import annotations
 from pydantic import BaseModel, Field
 
 from signalkit.governance.decision_log import (
+    ChainVerification,
     DecisionEntry,
     summarise,
     verify_chain,
@@ -60,9 +61,8 @@ class ComplianceReport(BaseModel):
     statement: str  # a Markdown render for an auditor
 
 
-def _evidence(entries: list[DecisionEntry]) -> dict:
+def _evidence(entries: list[DecisionEntry], chain: ChainVerification) -> dict:
     s = summarise(entries)
-    chain = verify_chain(entries)
     faith = [e.faithfulness_score for e in entries if e.faithfulness_score is not None]
     return {
         "decisions": s.total_decisions,
@@ -234,9 +234,14 @@ def compliance_report(
     *,
     agency: str,
     accountable_official: str,
+    chain: ChainVerification | None = None,
 ) -> ComplianceReport:
-    """Generate the compliance report from the audit log."""
-    ev = _evidence(entries)
+    """Generate the compliance report from the audit log.
+
+    ``chain`` is the result of checking the log itself. It has to be passed when
+    ``entries`` are published copies: with parts left out, they no longer match
+    their hashes."""
+    ev = _evidence(entries, chain or verify_chain(entries))
     frameworks = [_dta(ev), _nist(ev), _iso42001(ev)]
 
     lines = [

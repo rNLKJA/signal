@@ -3,6 +3,16 @@
 import pytest
 
 from signalkit.analyst import core
+from signalkit.ratelimit import RateLimiter
+
+
+@pytest.fixture(autouse=True)
+def _default_deployment(monkeypatch):
+    """Every test starts from the public demo's settings: reviews closed, explorer
+    off, and a full day's model calls left."""
+    monkeypatch.delenv("SIGNAL_API_KEY", raising=False)
+    monkeypatch.delenv("SIGNAL_EXPLORER", raising=False)
+    monkeypatch.setattr(core, "_model_budget", RateLimiter(limit=200, window_seconds=86400))
 
 
 @pytest.fixture(autouse=True)

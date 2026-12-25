@@ -18,7 +18,7 @@ Most data products show you a chart. Signal also shows you how the answer was re
 ```bash
 curl -X POST https://rnlkja--signal-api-api.modal.run/ask \
   -H 'Content-Type: application/json' \
-  -d '{"question": "How is theft trending in Adelaide?", "offense": "theft", "region": "adelaide"}'
+  -d '{"offense": "theft", "region": "adelaide"}'
 ```
 
 ```json
@@ -32,7 +32,9 @@ curl -X POST https://rnlkja--signal-api-api.modal.run/ask \
 }
 ```
 
-That `decision_id` resolves at `GET /decisions` to the full audit entry: model provenance, data sources, decision category, confidence, risk tier, and the human-review flag.
+That `decision_id` resolves at `GET /decisions/{decision_id}` to its audit entry: model provenance, data sources, decision category, confidence, risk tier, and the human-review flag.
+
+What's published is a copy. It holds text that Signal or its model wrote, and the offence and region a visitor asked for, which have to match all or part of a known name. Very short ones are hidden. A visitor's question, a reviewer's name and reasons, and dataset titles are left out, and the entry's `withheld` field says which. Since version 1.22.0 a visitor's question isn't stored or sent to the model at all.
 
 ## The problem
 
@@ -65,7 +67,7 @@ The analyst layer ([`signalkit/analyst/core.py`](signalkit/analyst/core.py)) app
 
 The log is plain JSONL: one decision per line, UTF-8, no special tooling needed to read or grep it, and `to_dicts()` hands it straight to pandas or DuckDB for analysis.
 
-**The trail is tamper-evident.** Each entry carries the hash of the entry before it (`prev_hash`) and a hash of its own content (`entry_hash`), so the log is a chain. Editing, deleting or reordering any past decision breaks the chain, and `GET /decisions/verify` re-walks it and reports exactly where. This turns the audit trail from "we wrote it down" into "we can show it was not changed" — the integrity the EU AI Act's traceability obligation expects. The dashboard shows a live `🔒 audit chain verified` badge with the head-hash digest. Entries written before this shipped carry no hash; they are reported honestly as legacy rather than failing the check.
+**The trail is tamper-evident.** Each entry carries the hash of the entry before it (`prev_hash`) and a hash of its own content (`entry_hash`), so the log is a chain. Editing or reordering decisions, or deleting any but the newest, breaks the chain, and `GET /decisions/verify` re-walks it and reports exactly where. It can't tell if entries were cut off the end. This turns the audit trail from "we wrote it down" into "we can show it was not changed" — the integrity the EU AI Act's traceability obligation expects. The dashboard shows a live `🔒 audit chain verified` badge with the head-hash digest. Entries written before this shipped carry no hash; they are reported honestly as legacy rather than failing the check. The check runs on the record itself and shows only the newest hash. Published copies leave the hashes out, because with one anyone could check a guess at the text that was left out.
 
 A short write-up of the design and the compliance reasoning is in [CASE_STUDY.md](CASE_STUDY.md).
 
@@ -94,14 +96,14 @@ On the dashboard these surface as a **forecast cone** on the trend chart, a **mo
 
 | Endpoint | What it does |
 |---|---|
-| `GET /` | Interactive dashboard — ask questions, see the chart, watch the audit trail fill in. One self-contained page, no frameworks, no CDN. |
-| `POST /ask` | Ask the analyst. Filters: `offense`, `region` (substring), `months` (2–24). Returns narrative, stats (trend, anomalies, top offences, offence-division split), and the `decision_id`. Rate-limited per client (default 20/min, `429` + `Retry-After` beyond that). |
+| `GET /` | Interactive dashboard — ask questions, see the chart, watch the audit trail fill in. One page with no framework, plus two pinned libraries for the charts and the map. |
+| `POST /ask` | Ask the analyst. Filters: `offense` (every type whose name contains it), `region` (the full name of one area), `months` (2–24). Returns narrative, stats (trend, anomalies, top offences, offence-division split), and the `decision_id`. Each visitor, meaning one internet address, can ask 20 times a minute and 60 times an hour. Their first 10 in an hour are always answered, and the rest count towards 300 an hour that all visitors share. Past a limit the reply is `429` with `Retry-After`. |
 | `POST /compare` | One offence scope across SA regions: aligned monthly series, totals, YoY, trend per region. Audit-logged and rate-limited like `/ask`. |
 | `POST /ask/multi` | A compound question over 2–6 offences, answered as a traceable tree: each offence is its own logged, faithfulness-checked sub-decision (`parent_decision_id`), and a parent decision synthesises them. The whole tree is in the tamper-evident chain. |
 | `GET /decisions` | The governance log, live. Most recent entries, `limit` up to 100. |
 | `GET /decisions/verify` | Re-walk the audit log's hash chain and report whether it is intact, with the head-hash digest and the `decision_id` of any break. |
-| `GET /decisions/{decision_id}` | Resolve any `decision_id` from an answer to its full audit entry. |
-| `POST /decisions/{decision_id}/review` | Record a human review of a decision — reviewer, and an override with a required reason. Appended as its own audit event; the log is never mutated. |
+| `GET /decisions/{decision_id}` | Resolve any `decision_id` from an answer to its published audit entry. |
+| `POST /decisions/{decision_id}/review` | Record a human review of a decision — reviewer, and an override with a required reason. Appended as its own audit event; the log is never mutated. Needs the review key, and is closed on the public demo. |
 | `GET /governance/summary` | The governance posture, quantified: review rate, reviews recorded, outstanding reviews, risk tiers, model breakdown. |
 | `GET /governance/faithfulness-eval` | How well the faithfulness check itself performs: precision/recall against a labelled set, the cases it misses, and the LLM-judge second signal. |
 | `GET /governance/compliance-report` | An auditor-ready report mapping the live log to ISO/IEC 42001, the NIST AI RMF, and the DTA Policy v2.0 — each requirement with how it's met, live evidence, and an honest status. |
@@ -123,7 +125,7 @@ The parts worth a closer look:
 - **All three mandatory DTA artefacts, generated live.** The use-case register, transparency statement, and AI use-case impact assessment are computed from the same log the product writes — never hand-authored, so they can't drift from what the system actually does.
 - **Real statistics, not just percentages.** Mann-Kendall trend significance, robust Sen slopes with CIs, seasonal decomposition and a forecast with prediction intervals ([`stats.py`](signalkit/analyst/stats.py)) — surfaced as a forecast cone, a seasonal heatmap and a *Statistical reading* card, and stated in the narrative with their *p*-values. See [Statistical analysis](#statistical-analysis).
 - **The LLM is checked — and the check is measured.** Every model-written narrative is deterministically verified against the computed figures (no fabricated numbers, no trend it contradicts); a failure is rejected, the deterministic template is served, and the rejection is logged with a faithfulness score. The check's *own* accuracy is measured against a hand-labelled set and reported in the model card (`GET /governance/faithfulness-eval`): precision 1.0 (it never wrongly rejects a faithful narrative) and a known recall gap on semantic errors, which is why an LLM judge runs as an independent second signal. Honest about what the check can and cannot catch.
-- **Two jurisdictions, one governed path.** SA Police and NYC NYPD run through the same analyst, plus a governed explorer over ~1,900 open datasets across data.sa / NSW / VIC and NYC Open Data.
+- **Two jurisdictions, one governed path.** SA Police and NYC NYPD run through the same analyst, plus a governed explorer over ~1,900 open datasets across data.sa / NSW / VIC and NYC Open Data. The explorer is off unless `SIGNAL_EXPLORER=1`, and it's off on the public demo.
 - **Live and durable.** Deployed on Modal with the audit log persisted to a Volume, so the trail survives cold starts. Frozen, contract-tested API at **v1.0.0**; tests, CI, and a health-checked Docker image.
 
 <details>
@@ -159,6 +161,7 @@ The parts worth a closer look:
 - [x] AI use-case impact assessment (`/governance/impact-assessment`): the third DTA Policy v2.0 artefact (mandatory from 15 Dec 2026), generated live from the audit log — one assessment per in-scope use case with affected groups, risks, mitigations (citing the faithfulness eval and human-review rate), fairness considerations and residual risk. Rendered in the dashboard governance panel alongside the register, transparency statement and model card
 - [x] Fairness lens on comparisons: every region/borough comparison carries an explicit disparate-impact caveat — raw counts are not rates and may reflect population, reporting and policing intensity rather than offending, so they must not be used to rank or target places or people. Surfaced in the compare view and in the transparency statement
 - [x] Statistical analysis layer (`signalkit/analyst/stats.py`, numpy + scipy): Mann-Kendall trend significance, robust Sen/Theil-Sen slope with CI, additive seasonal decomposition (with an honest under-two-years flag), and a deseasonalised level+trend forecast with empirical prediction intervals — wired into the narrative and faithfulness eval, and visualised as a forecast cone, a month × year seasonal heatmap and a *Statistical reading* card
+- [x] Safer in public (**1.22.0**): the page shows every value as plain text and the browser runs only Signal's own script and its chart and map libraries; the public log leaves out visitors' questions and what reviewers typed; text fields have a maximum length and the source has to be a known one; one slow request no longer holds up everyone else; reviews need a key and the explorer is off by default; each visitor has an hourly limit, so does everything past each visitor's first 10 questions, and paid model calls have a daily one; a region counts that place only (Port Augusta used to include Port Augusta West)
 
 </details>
 
@@ -175,6 +178,14 @@ As of **v1.0.0** the public response shapes for `/ask`, `/compare`, `/decisions`
 tests. Fields may be added, but existing fields will not change meaning or disappear
 without a major version bump.
 
+1.22.0 made exceptions, to close security holes and correct a wrong total. Reviews and the
+catalogue endpoints are closed unless they're switched on. `region` needs the full name of one area.
+Text fields and request bodies have a maximum length, `/ask/multi` refuses an empty offence, and an
+unknown `source` is refused, where it used to be read as SA. When only the offence doesn't match, the
+`404` for a known region lists offences and no regions. `/ask/multi` no longer returns the question,
+`422` replies no longer repeat what was sent, and published audit entries leave out some text and the
+hashes.
+
 ## Architecture and scaling
 
 Signal is deliberately small and self-contained, but the pieces are chosen so it could grow into a real agency deployment.
@@ -189,8 +200,9 @@ Signal is deliberately small and self-contained, but the pieces are chosen so it
   ```
 
   At agency scale the single-writer JSONL would move behind a durable store (Postgres or object storage with an append log), keeping the same schema and the same "log on the request path" guarantee.
-- **Single container by design.** The rate limiter (in-process sliding window) and the single-writer log require exactly one container (`max_containers=1`); `min_containers=1` keeps it warm. That is a correctness pin, not just a cost choice.
-- **Optional auth.** Privileged actions (recording an official human review) lock behind an API key: set `SIGNAL_API_KEY` and callers must send `X-API-Key`. Unset (the public demo) leaves them open. The accountable official and agency stamped on every record are set with `SIGNAL_ACCOUNTABLE_OFFICIAL` and `SIGNAL_AGENCY`.
+- **Single container by design.** The rate limiter (in-process sliding window) and the single-writer log require exactly one container (`max_containers=1`); `min_containers=1` keeps it warm. That is a correctness pin, not just a cost choice. The container takes in up to 100 requests at the same time and works on 40 of them. It gives up on one that takes over 10 seconds to arrive, and at most 20 wait for the model at once, so one slow visitor doesn't hold up the rest.
+- **A ceiling on cost.** Signal makes at most 200 paid model calls in 24 hours (`SIGNAL_LLM_DAILY_LIMIT`), then answers from the fixed template. One visitor, meaning one internet address, can ask 60 questions an hour (`SIGNAL_VISITOR_LIMIT`). The first 10 are always answered. The rest count towards 300 an hour for all visitors together (`SIGNAL_SHARED_LIMIT`). Once those are used up, everyone else can still ask their first 10. A multi-step question counts once for each offence, and one that goes past the first 10 counts wholly towards the 300. The counts are kept in memory, so a restart sets them back to zero.
+- **Reviews need a key.** Set `SIGNAL_API_KEY`, and callers send it as `X-API-Key` to record an official human review. Unset, as on the public demo, reviews are closed. The accountable official and agency named on the register and the statements are set with `SIGNAL_ACCOUNTABLE_OFFICIAL` and `SIGNAL_AGENCY`.
 - **Honest limits.** The catalogue explorer fetches rows client-side with a cap, so very large datasets are sampled (and flagged in the result) rather than scanned whole. Full authentication, multi-tenancy and a durable store are the next production steps, not things already shipped.
 
 ## Reproduce

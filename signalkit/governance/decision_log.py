@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import uuid
 from datetime import datetime, timezone
 from enum import Enum
@@ -473,9 +474,9 @@ def transparency_statement(
         "individuals; comparisons carry this caveat explicitly."
     )
     public = (
-        "Every AI-assisted answer carries a decision_id, and the full audit trail "
-        "is a public endpoint (GET /decisions). The use-case register and this "
-        "statement are generated live from that log."
+        "Every AI-assisted answer carries a decision_id, and the audit trail is a "
+        "public endpoint (GET /decisions). The use-case register and this statement are "
+        "generated live from that log."
     )
     statement = (
         f"# AI transparency statement\n\n"
@@ -695,7 +696,7 @@ def impact_assessment(
                 f"({round(review_rate * 100)}% of decisions in this use case); reviews and "
                 "overrides are recorded against the decision."
             ),
-            "Full audit trail is public (GET /decisions); every output carries a decision_id.",
+            "The audit trail is public (GET /decisions); every output carries a decision_id.",
         ]
         oversight = (
             f"{len(needs)} of {len(es)} decisions in this use case were flagged for human "
@@ -780,6 +781,7 @@ class DecisionLogger:
         #: Back-compat / convenience: the file path when the store is file-backed.
         self.path = getattr(store, "path", None)
         self._last_hash: str | None = None  # lazily loaded from the store tail
+        self._lock = threading.Lock()  # or two answers at once could claim the same place
 
     def _tail_hash(self) -> str:
         """entry_hash of the last logged entry, or GENESIS for an empty/legacy log.
@@ -800,10 +802,11 @@ class DecisionLogger:
 
     def log(self, entry: DecisionEntry) -> None:
         """Append a DecisionEntry, chaining it to the previous one by hash."""
-        entry.prev_hash = self._tail_hash()
-        entry.entry_hash = entry.content_hash()
-        self._store.append(entry.to_jsonl_line())
-        self._last_hash = entry.entry_hash
+        with self._lock:
+            entry.prev_hash = self._tail_hash()
+            entry.entry_hash = entry.content_hash()
+            self._store.append(entry.to_jsonl_line())
+            self._last_hash = entry.entry_hash
 
     def verify(self) -> ChainVerification:
         """Re-walk the log and confirm the hash chain is intact."""
@@ -825,7 +828,10 @@ class DecisionLogger:
 class ChainVerification(BaseModel):
     """The verdict on whether the audit log's hash chain is intact."""
 
-    valid: bool = Field(description="True if no edit, deletion or reordering was detected")
+    valid: bool = Field(
+        description="True if no edit, deletion or reordering was detected. Entries cut off "
+                    "the end of the log are not detected"
+    )
     entries_total: int = Field(description="Total entries read from the log")
     chained_entries: int = Field(default=0, description="Entries covered by the tamper-evident chain")
     legacy_entries: int = Field(

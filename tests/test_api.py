@@ -74,20 +74,32 @@ def test_decision_resolves_by_id(client):
 def test_unknown_decision_id_404(client):
     response = client.get("/decisions/d-doesnotexist")
     assert response.status_code == 404
-    assert "d-doesnotexist" in response.json()["detail"]
+    assert response.json()["detail"] == "No such decision in the audit log."
 
 
-def test_record_review_logged_and_counted(client):
+@pytest.fixture()
+def reviewer(client, monkeypatch):
+    """The same client, holding the review key."""
+    monkeypatch.setenv("SIGNAL_API_KEY", "secret")
+    client.headers["X-API-Key"] = "secret"
+    return client
+
+
+def test_record_review_logged_and_counted(reviewer):
+    client = reviewer
     decision_id = client.post("/ask", json={"offense": "theft"}).json()["decision_id"]
     r = client.post(
         f"/decisions/{decision_id}/review",
-        json={"reviewer": "analyst@sapol.sa.gov.au", "note": "Looks right."},
+        json={"reviewer": "analyst@agency.example", "note": "Looks right."},
     )
     assert r.status_code == 200
     review = r.json()
     assert review["decision_category"] == "review"
     assert review["reviews_decision_id"] == decision_id
-    assert review["human_reviewer"] == "analyst@sapol.sa.gov.au"
+    # the log keeps who it was and what they said; the public copy doesn't
+    logged = client.app.state.analyst.get_decision(review["decision_id"])
+    assert (logged.human_reviewer, logged.notes) == ("analyst@agency.example", "Looks right.")
+    assert "analyst@agency.example" not in r.text and "Looks right." not in r.text
     # the review is its own audit entry, appended (log never mutated)
     assert decision_id in [d["decision_id"] for d in client.get("/decisions").json()]
     summary = client.get("/governance/summary").json()
@@ -95,7 +107,8 @@ def test_record_review_logged_and_counted(client):
     assert summary["total_decisions"] == 1  # the review is not counted as a decision
 
 
-def test_override_requires_reason(client):
+def test_override_requires_reason(reviewer):
+    client = reviewer
     decision_id = client.post("/ask", json={"offense": "theft"}).json()["decision_id"]
     bad = client.post(
         f"/decisions/{decision_id}/review",
@@ -110,8 +123,8 @@ def test_override_requires_reason(client):
     assert ok.json()["override_applied"] is True
 
 
-def test_review_unknown_decision_404(client):
-    r = client.post("/decisions/d-nope/review", json={"reviewer": "analyst"})
+def test_review_unknown_decision_404(reviewer):
+    r = reviewer.post("/decisions/d-nope/review", json={"reviewer": "analyst"})
     assert r.status_code == 404
 
 
@@ -167,9 +180,10 @@ def test_ask_includes_offense_division_split(client):
     assert sum(stats["by_offense_division"].values()) == stats["total_offences"]
 
 
-def test_review_open_without_api_key(client):
+def test_reviews_closed_without_api_key(client):
     did = client.post("/ask", json={"offense": "theft"}).json()["decision_id"]
-    assert client.post(f"/decisions/{did}/review", json={"reviewer": "a"}).status_code == 200
+    assert client.post(f"/decisions/{did}/review", json={"reviewer": "a"}).status_code == 403
+    assert client.get("/governance/summary").json()["reviews_recorded"] == 0
 
 
 def test_review_locked_with_api_key(client, monkeypatch):

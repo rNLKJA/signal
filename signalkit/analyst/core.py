@@ -32,9 +32,9 @@ import threading
 import uuid
 from collections import deque
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from signalkit.analyst import stats as tstats
 from signalkit.analyst.eval import (
@@ -43,6 +43,7 @@ from signalkit.analyst.eval import (
     evaluate,
     measure_check,
 )
+from signalkit.analyst.public_view import PublicEntry, public_view
 from signalkit.data import catalogue, nyc, sa_crime
 from signalkit.data.sa_crime import MonthlyRecord
 from signalkit.governance import (
@@ -64,6 +65,7 @@ from signalkit.governance import (
     summarise,
     transparency_statement,
 )
+from signalkit.ratelimit import RateLimiter
 
 DEFAULT_AGENCY = "Signal (demo · South Australia Police context)"
 DEFAULT_ACCOUNTABLE_OFFICIAL = "Accountable Official (demo)"
@@ -98,6 +100,29 @@ def _records_for(source: str, offline):
         return nyc.get_records(offline)
     return get_records(offline)
 
+
+def _in_scope(records, offense: str | None, region: str | None) -> list:
+    """The records one question covers.
+
+    An offence filter is a group: "theft" covers every theft type, and the answer
+    says so ("offences matching 'theft'"). A region is one place, so its whole name
+    has to match. Matching part of a name counted PORT AUGUSTA WEST as PORT AUGUSTA."""
+    wanted = (offense or "").lower()
+    place = (region or "").lower()
+    return [
+        r
+        for r in records
+        if wanted in r.offense.lower() and (not place or place == r.region.lower())
+    ]
+
+
+def _region_suggestions(records, region: str | None) -> list[str]:
+    """Area names to offer when a region didn't match: the near ones, else all of them."""
+    names = sorted({r.region for r in records})
+    place = (region or "").lower()
+    return [n for n in names if place and place in n.lower()] or names
+
+
 DETERMINISTIC_MODEL = "signal-stats-v1 (deterministic)"
 DEFAULT_LOG_PATH = "logs/decisions.jsonl"
 DEFAULT_LLM_BASE_URL = "https://api.deepseek.com"
@@ -115,14 +140,37 @@ class NoDataError(Exception):
         self.suggestions = suggestions
 
 
-class AnalystQuery(BaseModel):
-    """A question to the analyst. Filters are case-insensitive substrings."""
+# Longest text accepted in each kind of free-text field. The longest offence name in
+# the data is under 80 characters.
+MAX_FILTER = 80
+MAX_QUESTION = 300
+MAX_NOTE = 500
 
-    question: str = Field(default="", description="Free-text question, recorded in the audit log")
-    offense: str | None = Field(default=None, description="Offence filter, e.g. 'theft'")
-    region: str | None = Field(default=None, description="Region/borough filter")
+Filter = Annotated[str, Field(min_length=1, max_length=MAX_FILTER)]
+Source = Literal["sa", "nyc"]
+
+
+class Question(BaseModel):
+    """What every question has in common: spaces around a filter don't count."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+
+class AnalystQuery(Question):
+    """A question to the analyst.
+
+    ``offense`` covers every offence type whose name contains the text. ``region``
+    names one area, so it has to be the full name. Neither is case-sensitive."""
+
+    question: str = Field(default="", max_length=MAX_QUESTION, description="Free-text question")
+    offense: str | None = Field(
+        default=None, max_length=MAX_FILTER, description="Offence filter, e.g. 'theft'"
+    )
+    region: str | None = Field(
+        default=None, max_length=MAX_FILTER, description="Full name of one region/borough"
+    )
     months: int = Field(default=12, ge=2, le=24, description="Trailing window size in months")
-    source: str = Field(default="sa", description="Data source: sa | nyc")
+    source: Source = Field(default="sa", description="Data source: sa | nyc")
 
 
 class TrendStats(BaseModel):
@@ -183,24 +231,28 @@ class TrendStats(BaseModel):
     )
 
 
-class CompareQuery(BaseModel):
+class CompareQuery(Question):
     """Compare one offence scope across regions/boroughs."""
 
-    question: str = Field(default="", description="Free-text question, recorded in the audit log")
-    offense: str | None = Field(default=None, description="Offence filter, e.g. 'theft'")
+    question: str = Field(default="", max_length=MAX_QUESTION, description="Free-text question")
+    offense: str | None = Field(
+        default=None, max_length=MAX_FILTER, description="Offence filter, e.g. 'theft'"
+    )
     months: int = Field(default=12, ge=2, le=24)
-    source: str = Field(default="sa", description="Data source: sa | nyc")
+    source: Source = Field(default="sa", description="Data source: sa | nyc")
 
 
-class MultiQuery(BaseModel):
+class MultiQuery(Question):
     """A compound question over several offences, answered as linked sub-decisions."""
 
-    question: str = Field(default="", description="Free-text question, recorded in the audit log")
-    offenses: list[str] = Field(min_length=2, max_length=6,
-                                description="Two to six offence scopes to analyse and synthesise")
-    region: str | None = Field(default=None, description="Region/borough filter")
+    question: str = Field(default="", max_length=MAX_QUESTION, description="Free-text question")
+    offenses: list[Filter] = Field(min_length=2, max_length=6,
+                                   description="Two to six offence scopes to analyse and synthesise")
+    region: str | None = Field(
+        default=None, max_length=MAX_FILTER, description="Full name of one region/borough"
+    )
     months: int = Field(default=18, ge=2, le=24)
-    source: str = Field(default="sa", description="Data source: sa | nyc")
+    source: Source = Field(default="sa", description="Data source: sa | nyc")
 
 
 _MONTH_NAMES = {
@@ -299,12 +351,16 @@ class GenericTrend(BaseModel):
 class ReviewRequest(BaseModel):
     """A human review recorded against a prior decision."""
 
-    reviewer: str = Field(min_length=1, description="Who reviewed (email or role)")
+    reviewer: str = Field(
+        min_length=1, max_length=MAX_FILTER, description="Who reviewed (email or role)"
+    )
     override: bool = Field(default=False, description="True if the human overrode the result")
     override_reason: str | None = Field(
-        default=None, description="Required when override is true"
+        default=None, max_length=MAX_NOTE, description="Required when override is true"
     )
-    note: str | None = Field(default=None, description="Optional free-text note")
+    note: str | None = Field(
+        default=None, max_length=MAX_NOTE, description="Optional free-text note"
+    )
 
     @model_validator(mode="after")
     def _reason_required_when_override(self) -> ReviewRequest:
@@ -316,8 +372,12 @@ class ReviewRequest(BaseModel):
 class AnalyseRequest(BaseModel):
     """Request to combine and trend one or more catalogue resources."""
 
-    resource_ids: list[str] = Field(min_length=1, description="data store resource ids to combine")
-    title: str = Field(default="", description="Label for the combined dataset")
+    resource_ids: list[Filter] = Field(
+        min_length=1, max_length=10, description="data store resource ids to combine"
+    )
+    title: str = Field(
+        default="", max_length=MAX_QUESTION, description="Label for the combined dataset"
+    )
     portal: str = Field(default="sa", description="Portal key: sa | nsw | vic")
 
 
@@ -548,6 +608,25 @@ _narrative_cache: dict[str, str] = {}
 _narrative_cache_order: deque[str] = deque()
 _narrative_cache_lock = threading.Lock()
 
+# The most paid model calls Signal makes in 24 hours, however many visitors there
+# are and wherever they say they come from. Past it, answers use the fixed sentences.
+DEFAULT_LLM_DAILY_LIMIT = 200
+_model_budget = RateLimiter(
+    limit=int(os.environ.get("SIGNAL_LLM_DAILY_LIMIT", DEFAULT_LLM_DAILY_LIMIT)),
+    window_seconds=24 * 60 * 60,
+)
+
+
+# A model call keeps its visitor's thread until the reply arrives, and the whole site
+# shares 40 threads. So at most half of them wait for the model. Past that, an answer
+# uses the fixed sentences instead of joining the queue.
+MODEL_CALLS_AT_ONCE = 20
+_model_places = threading.BoundedSemaphore(MODEL_CALLS_AT_ONCE)
+
+
+class ModelUnavailable(Exception):
+    """No paid call was made: the day's calls are used up, or too many are under way."""
+
 
 def _llm_complete(prompt: str, model: str, base_url: str, api_key: str) -> str:
     """Call any OpenAI-compatible chat-completions API, with caching."""
@@ -558,19 +637,27 @@ def _llm_complete(prompt: str, model: str, base_url: str, api_key: str) -> str:
         if cache_key in _narrative_cache:
             return _narrative_cache[cache_key]
 
-    response = httpx.post(
-        f"{base_url.rstrip('/')}/chat/completions",
-        headers={"Authorization": f"Bearer {api_key}"},
-        json={
-            "model": model,
-            # Reasoning models (e.g. deepseek-v4-pro) spend tokens thinking
-            # before answering; the budget must cover both or content
-            # comes back empty.
-            "max_tokens": 1500,
-            "messages": [{"role": "user", "content": prompt}],
-        },
-        timeout=60.0,
-    )
+    if not _model_places.acquire(blocking=False):
+        raise ModelUnavailable
+    try:
+        # A limit of 0 means no paid calls, though the limiter reads 0 as "no limit".
+        if _model_budget.limit <= 0 or _model_budget.check("all") is not None:
+            raise ModelUnavailable
+        response = httpx.post(
+            f"{base_url.rstrip('/')}/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={
+                "model": model,
+                # Reasoning models (e.g. deepseek-v4-pro) spend tokens thinking
+                # before answering; the budget must cover both or content
+                # comes back empty.
+                "max_tokens": 1500,
+                "messages": [{"role": "user", "content": prompt}],
+            },
+            timeout=60.0,
+        )
+    finally:
+        _model_places.release()
     response.raise_for_status()
     narrative = (response.json()["choices"][0]["message"]["content"] or "").strip()
     if not narrative:
@@ -649,16 +736,33 @@ def _llm_judge(narrative: str, allowed: set, trend_direction: str) -> bool | Non
 # The faithfulness-check validation is computed against a static labelled set, so
 # it is cached per process. The judge variant reuses the LLM client's own cache.
 _validation_cache: dict = {}
+_validation_lock = threading.Lock()  # so visitors who ask together share one paid check
 
 
 def compute_validation() -> dict:
-    """Measure the faithfulness check (deterministic + LLM judge if a key is set)."""
-    key = "with-judge" if os.environ.get("SIGNAL_LLM_API_KEY") else "deterministic-only"
-    if key not in _validation_cache:
-        _validation_cache[key] = measure_check(
-            judge_fn=_llm_judge if key == "with-judge" else None
-        )
-    return _validation_cache[key]
+    """Measure the faithfulness check (deterministic + LLM judge if a key is set).
+
+    The judge needs a paid call per case, so one visitor measures it and the result is
+    kept. Nobody waits for that. Until it's done, the others get the deterministic part.
+    """
+    if not os.environ.get("SIGNAL_LLM_API_KEY"):
+        return measure_check()
+    if _validation_lock.acquire(blocking=False):
+        try:
+            if "with-judge" not in _validation_cache:
+                result = measure_check(judge_fn=_llm_judge)
+                if result["llm_judge"].get("available") is False:
+                    # A call failed or a limit was reached. So this isn't kept, and the
+                    # next look pays only for the answers that are missing.
+                    note = "The model didn't answer every case. Look again later."
+                    return {**result, "llm_judge": {"available": False, "note": note}}
+                _validation_cache["with-judge"] = result
+        finally:
+            _validation_lock.release()
+    if "with-judge" in _validation_cache:
+        return _validation_cache["with-judge"]
+    being_measured = {"available": False, "note": "Being measured now. Look again in a minute."}
+    return {**measure_check(), "llm_judge": being_measured}
 
 
 def _ask_prompt(stats: TrendStats, query: AnalystQuery) -> str:
@@ -742,17 +846,20 @@ class Analyst:
     def ask(self, query: AnalystQuery, parent_decision_id: str | None = None) -> AnalystAnswer:
         records, source_label = _records_for(query.source, self._offline)
 
-        filtered = [
-            r
-            for r in records
-            if (not query.offense or query.offense.lower() in r.offense.lower())
-            and (not query.region or query.region.lower() in r.region.lower())
-        ]
+        filtered = _in_scope(records, query.offense, query.region)
         if not filtered:
+            in_region = _in_scope(records, None, query.region)
+            if query.region and in_region:
+                raise NoDataError(
+                    "No records match that offence in that region.",
+                    suggestions={"offenses": sorted({r.offense for r in in_region})[:30]},
+                )
             raise NoDataError(
-                "No records match those filters.",
+                "No records match. A region has to be the full name of one area."
+                if query.region
+                else "No records match that offence.",
                 suggestions={
-                    "regions": sorted({r.region for r in records}),
+                    "regions": _region_suggestions(records, query.region),
                     "offenses": sorted({r.offense for r in records})[:30],
                 },
             )
@@ -1046,32 +1153,37 @@ class Analyst:
         self._commit(entry)
         return entry
 
+    def published(self) -> list[PublicEntry]:
+        """Every entry as the public sees it, without what a visitor or reviewer typed freely."""
+        return [public_view(e) for e in self._logger.read_all()]
+
     def governance_summary(self) -> GovernanceSummary:
         """Aggregate the audit log: review rate, risk tiers, model breakdown."""
-        return summarise(self._logger.read_all())
+        return summarise(self.published())
 
     def use_case_register(self) -> UseCaseRegister:
         """The DTA-style register of in-scope AI use cases, live from the log."""
-        return register(self._logger.read_all(), self._agency, self._accountable_official)
+        return register(self.published(), self._agency, self._accountable_official)
 
     def transparency(self) -> TransparencyStatement:
         """A DTA-style AI transparency statement, generated from the log."""
         return transparency_statement(
-            self._logger.read_all(), self._agency, self._accountable_official
+            self.published(), self._agency, self._accountable_official
         )
 
     def impact_assessment(self) -> ImpactAssessment:
         """A DTA-style AI use-case impact assessment, generated from the log."""
         return impact_assessment(
-            self._logger.read_all(), self._agency, self._accountable_official
+            self.published(), self._agency, self._accountable_official
         )
 
     def compliance_report(self) -> ComplianceReport:
         """An auditor-ready compliance report (ISO 42001 / NIST AI RMF / DTA)."""
         return compliance_report(
-            self._logger.read_all(),
+            self.published(),
             agency=self._agency,
             accountable_official=self._accountable_official,
+            chain=self.verify_log(),
         )
 
     def model_card(self) -> ModelCard:
@@ -1079,7 +1191,7 @@ class Analyst:
         import signalkit
 
         return model_card(
-            self._logger.read_all(),
+            self.published(),
             agency=self._agency,
             accountable_official=self._accountable_official,
             version=signalkit.__version__,
