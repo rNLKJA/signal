@@ -205,6 +205,14 @@ Signal is deliberately small and self-contained, but the pieces are chosen so it
 - **Reviews need a key.** Set `SIGNAL_API_KEY`, and callers send it as `X-API-Key` to record an official human review. Unset, as on the public demo, reviews are closed. The accountable official and agency named on the register and the statements are set with `SIGNAL_ACCOUNTABLE_OFFICIAL` and `SIGNAL_AGENCY`.
 - **Honest limits.** The catalogue explorer fetches rows client-side with a cap, so very large datasets are sampled (and flagged in the result) rather than scanned whole. Full authentication, multi-tenancy and a durable store are the next production steps, not things already shipped.
 
+## On trial: a log that writes itself
+
+[`trial/signal_log.py`](trial/signal_log.py) keeps a plain record of what Claude Code does on one Mac: one line when a session starts and one after each reply, with no words, commands or file names. It logs nothing until someone runs it in Terminal and types yes, and it stops logging by itself after 14 days. It is the first piece of the next Signal and doesn't touch the crime demo.
+
+```bash
+python3 trial/signal_log.py on
+```
+
 ## Reproduce
 
 Requires Python 3.10 or later.
