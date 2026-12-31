@@ -39,7 +39,7 @@ ask: *how do you know the AI didn't make a number up?*
 
 Surface trends and anomalies in aggregate public-safety data, with a governed,
 inspectable audit trail. Aligned to the DTA *Policy for the responsible use of AI
-in government* (v2.0), the EU AI Act (Art. 50), and the Privacy Act 1988 (Cth).
+in government* (v2.0) and the EU AI Act (Art. 50).
 
 ## Out of scope
 
