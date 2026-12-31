@@ -8,7 +8,7 @@ This is the reusable core of [Signal](../../README.md). The crime-data analyst i
 
 Most AI-governance tooling sits beside the system as a dashboard you fill in later. This package is built to sit **on the request path**: logging is meant to happen as part of answering, so the system cannot return a result without first writing the record. A record you have to remember to keep is one you will eventually forget; one the system cannot operate without is one you can trust, and show an auditor.
 
-It is aligned to the Australian Government's [Policy for the responsible use of AI in government](https://www.digital.gov.au/ai/ai-in-government-policy) (DTA, v2.0), the EU AI Act traceability obligations, and the Privacy Act 1988 (Cth) automated-decision disclosure.
+It is aligned to the Australian Government's [Policy for the responsible use of AI in government](https://www.digital.gov.au/ai/ai-in-government-policy) (DTA, v2.0) and the EU AI Act traceability obligations.
 
 ## A governed decision in a few lines
 

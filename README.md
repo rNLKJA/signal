@@ -7,6 +7,8 @@
 
 An interactive product over South Australian and New York City crime data, with a statistical analyst layer — Mann-Kendall trend tests, robust Sen slopes, seasonal decomposition and forecasts — and a governance log that records every AI-assisted answer in a form aligned to the Australian Government's [Policy for the responsible use of AI in government](https://www.digital.gov.au/ai/ai-in-government-policy) (DTA) and the EU AI Act.
 
+Signal is a personal project. It uses only public open data, including the crime statistics SA Police publishes, and no information from my work at SA Police. It is not an SA Police or SA Government tool, is not approved for or used in my work, and does not speak for either.
+
 **Live demo: https://rnlkja--signal-api-api.modal.run** — ask it something and watch the audit trail fill in. Queries are shareable links: [`/?offense=theft&region=adelaide`](https://rnlkja--signal-api-api.modal.run/?offense=theft&region=adelaide).
 
 ![Signal in use: a question is typed, an answer comes back with a trend chart and stats, and a new entry lands at the top of the live governance log](.github/demo.gif)
@@ -40,7 +42,7 @@ What's published is a copy. It holds text that Signal or its model wrote, and th
 
 ## The problem
 
-The Australian Government's [Policy for the responsible use of AI in government](https://www.digital.gov.au/ai/ai-in-government-policy) (DTA) makes AI governance mandatory for non-corporate Commonwealth entities, outside defence and the national intelligence community. **Version 2.0 took effect on 15 December 2025**, with new duties phased in from there, and version 2.1 made minor updates on 21 October 2026. Signal was mapped to version 2.0. Agencies must designate accountable officials, maintain a register of in-scope AI use cases, publish [AI transparency statements](https://www.dta.gov.au/ai-transparency-statement), and run impact assessments. The EU AI Act (2024/1689) adds risk-tier classification and traceability, and the Privacy Act 1988 (Cth) reforms add an automated decision-making disclosure obligation.
+The Australian Government's [Policy for the responsible use of AI in government](https://www.digital.gov.au/ai/ai-in-government-policy) (DTA) makes AI governance mandatory for non-corporate Commonwealth entities, outside defence and the national intelligence community. **Version 2.0 took effect on 15 December 2025**, with new duties phased in from there, and version 2.1 made minor updates on 21 October 2026. Signal was mapped to version 2.0. Agencies must designate accountable officials, maintain a register of in-scope AI use cases, publish [AI transparency statements](https://www.dta.gov.au/ai-transparency-statement), and run impact assessments. The EU AI Act (2024/1689) adds risk-tier classification and traceability. Since 10 December 2026, the Privacy Act 1988 (Cth) has required Commonwealth agencies and other APP entities to say in their privacy policy when a computer program uses personal information to make, or substantially help make, decisions that could significantly affect someone (APP 1.7 to 1.9). On the crime data, Signal's analyst only ever sees aggregates, so it does not trigger that duty. South Australian agencies are not covered by the Privacy Act; their baseline is the Information Privacy Principles Instruction.
 
 These rules are easy to nod along to and hard to actually meet, because compliance has to be captured at the moment a decision is made, not reconstructed for an auditor afterwards. Signal wires the record into the request path: the analyst cannot answer without logging, and a draft use-case register and transparency statement are generated live from that log.
 
@@ -127,7 +129,7 @@ On the dashboard these surface as a **forecast cone** on the trend chart, a **mo
 
 The parts worth a closer look:
 
-- **Governance on the request path, enforced.** The analyst physically cannot answer without first writing a typed audit entry — every answer funnels through one logging choke point, and a conformance test drives each endpoint (including error paths) and fails CI if any answer's `decision_id` is not in the log. The guarantee is checked, not just asserted. Aligned to the DTA Policy v2.0, the EU AI Act, and the Privacy Act 1988 (Cth).
+- **Governance on the request path, enforced.** The analyst physically cannot answer without first writing a typed audit entry — every answer funnels through one logging choke point, and a conformance test drives each endpoint (including error paths) and fails CI if any answer's `decision_id` is not in the log. The guarantee is checked, not just asserted. Aligned to the DTA Policy v2.0 and the EU AI Act.
 - **Per-step accountability for multi-step answers.** A compound question (`POST /ask/multi`) is decomposed into linked sub-decisions — each its own logged, faithfulness-checked entry pointing back to a parent that synthesises them — and the whole decision tree sits in the tamper-evident chain. Accountability that survives multi-step reasoning is the problem the Five Eyes agentic-AI guidance named hardest; this is a concrete answer to it.
 - **Drafts of three DTA documents, generated live.** The use-case register, transparency statement and impact assessment take their figures from the same log the product writes, so those can't drift from what the system did. The risks, the owner and the final judgement still need a person.
 - **Real statistics, not just percentages.** Mann-Kendall trend significance, robust Sen slopes with CIs, seasonal decomposition and a forecast with prediction intervals ([`stats.py`](signalkit/analyst/stats.py)) — surfaced as a forecast cone, a seasonal heatmap and a *Statistical reading* card, and stated in the narrative with their *p*-values. See [Statistical analysis](#statistical-analysis).
@@ -138,7 +140,7 @@ The parts worth a closer look:
 <details>
 <summary><b>Full shipped changelog</b> (every increment, newest capability last)</summary>
 
-- [x] Governance decision log (APS / EU AI Act / Privacy Act aligned)
+- [x] Governance decision log (APS / EU AI Act aligned)
 - [x] Data layer over SA Police open data with offline snapshot and stale-while-revalidate
 - [x] Offence-taxonomy harmonisation across the SA Police 2025-26 revision
 - [x] Analyst layer: trend stats, anomaly detection, every answer audit-logged
