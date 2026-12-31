@@ -11,7 +11,7 @@ An interactive product over South Australian and New York City crime data, with 
 
 ![Signal in use: a question is typed, an answer comes back with a trend chart and stats, and a new entry lands at the top of the live governance log](.github/demo.gif)
 
-<sub>Ask a question → the analyst answers with a trend chart, stats and a faithfulness score → the decision lands at the top of the audit trail, live. ([still screenshot](.github/dashboard.png))</sub>
+<sub>Ask a question → the analyst answers with a trend chart, stats and a faithfulness score → the decision lands at the top of the audit trail, live. Recorded in June 2026, so the page looks a little different now. ([still screenshot](.github/dashboard.png), also from June)</sub>
 
 Most data products show you a chart. Signal also shows you how the answer was reached: which model ran, what data informed it, what decision followed, and whether a human signed off. Every API response carries a `decision_id`, and the audit trail is itself a public endpoint — traceability is part of the product surface, not an ops file.
 
@@ -23,14 +23,16 @@ curl -X POST https://rnlkja--signal-api-api.modal.run/ask \
 
 ```json
 {
-  "narrative": "Between 2025-04 and 2026-03, SA Police recorded 4,031 offences for offences matching 'theft' in ADELAIDE. The trend over the window is flat. The latest month is up 30.0% on the month before. Year on year, the latest month is down 12.4%. Anomalous months flagged for human review: 2025-04.",
-  "stats": { "trend_direction": "flat", "yoy_change_pct": -12.4, "...": "..." },
+  "narrative": "Between 2025-07 and 2026-06, SA Police recorded 4,130 offences matching 'theft' in ADELAIDE. The trend over the window is rising. The latest month is down 19.7% on the month before. Year on year, the latest month is up 16.1%. A Mann-Kendall test finds no statistically significant trend (p=0.1499), so the movement is within normal variation. Projected next months: 2026-07 ~351, 2026-08 ~355, 2026-09 ~358 (with widening prediction intervals). Anomalous months flagged for human review: 2026-05.",
+  "stats": { "trend_direction": "rising", "yoy_change_pct": 16.1, "...": "..." },
   "decision_id": "d-7fb4f81e",
-  "data_source": "SA Police Crime statistics (data.gov.au) — FY2024-25 + FY2025-26 YTD — bundled snapshot",
+  "data_source": "SA Police Crime statistics (data.sa.gov.au) — FY2024-25 + FY2025-26 YTD — bundled snapshot fetched 2026-12-02",
   "model_used": "signal-stats-v1 (deterministic)",
   "human_review_required": true
 }
 ```
+
+That is the answer without a model key, from the data to June 2026. On the live demo a model may word the narrative, and the figures are the same.
 
 That `decision_id` resolves at `GET /decisions/{decision_id}` to its audit entry: model provenance, data sources, decision category, confidence, risk tier, and the human-review flag.
 
@@ -38,9 +40,9 @@ What's published is a copy. It holds text that Signal or its model wrote, and th
 
 ## The problem
 
-The Australian Government's [Policy for the responsible use of AI in government](https://www.digital.gov.au/ai/ai-in-government-policy) (DTA, Version 2.0, published 1 Dec 2025) makes AI governance mandatory across the public service. The **first mandatory requirements commence 15 June 2026**, and mandatory **AI use-case impact assessments** follow by **15 December 2026**. Agencies must designate accountable officials, maintain a register of in-scope AI use cases, publish [AI transparency statements](https://www.dta.gov.au/ai-transparency-statement), and run impact assessments. The EU AI Act (2024/1689) adds risk-tier classification and traceability, and the Privacy Act 1988 (Cth) reforms add an automated decision-making disclosure obligation.
+The Australian Government's [Policy for the responsible use of AI in government](https://www.digital.gov.au/ai/ai-in-government-policy) (DTA) makes AI governance mandatory for non-corporate Commonwealth entities, outside defence and the national intelligence community. **Version 2.0 took effect on 15 December 2025**, with new duties phased in from there, and version 2.1 made minor updates on 21 October 2026. Signal was mapped to version 2.0. Agencies must designate accountable officials, maintain a register of in-scope AI use cases, publish [AI transparency statements](https://www.dta.gov.au/ai-transparency-statement), and run impact assessments. The EU AI Act (2024/1689) adds risk-tier classification and traceability, and the Privacy Act 1988 (Cth) reforms add an automated decision-making disclosure obligation.
 
-These rules are easy to nod along to and hard to actually meet, because compliance has to be captured at the moment a decision is made, not reconstructed for an auditor afterwards. Signal wires the record into the request path: the analyst cannot answer without logging, and the use-case register and transparency statement are generated live from that log.
+These rules are easy to nod along to and hard to actually meet, because compliance has to be captured at the moment a decision is made, not reconstructed for an auditor afterwards. Signal wires the record into the request path: the analyst cannot answer without logging, and a draft use-case register and transparency statement are generated live from that log.
 
 The data deliberately sits in the same domain the author works in — policing — so the governance question is concrete rather than hypothetical.
 
@@ -52,10 +54,10 @@ How Signal maps to the DTA Policy v2.0 mandatory artifacts:
 
 | DTA Policy v2.0 requirement | In Signal |
 |---|---|
-| Accountable official & use-case owner | `human_reviewer`, `officer_id`, `agency` (env-configurable) |
-| Register of in-scope AI use cases | the log itself, rolled up live at `GET /governance/register` |
+| Accountable official & use-case owner | the official and agency are set with `SIGNAL_ACCOUNTABLE_OFFICIAL` and `SIGNAL_AGENCY`; there is no field for a use-case owner yet |
+| Register of in-scope AI use cases | a draft from the log at `GET /governance/register`: what was used, when and how often. A person still adds the owner, purpose and risk rating |
 | AI transparency statement | generated from the log at `GET /governance/transparency` |
-| AI use-case impact assessment | `risk_category`, `confidence_score`, `input_summary`, `model_output_summary`, `data_sources` |
+| AI use-case impact assessment | a draft at `GET /governance/impact-assessment`. The figures come from the log; the risks and the residual rating are fixed text, so a person has to do the real assessment |
 
 Every decision also records *what AI ran, what was decided, what data informed it, and whether a human reviewed it* — the questions the policy turns on. For the EU AI Act, `risk_category` records the tier (`unacceptable`, `high`, `limited`, `minimal`) so high-risk uses are flagged for the logging and oversight that Annex III requires. `confidence_score` and the UTC `timestamp` support the traceability obligations. A validator enforces that any human override carries a written reason, so the record cannot claim an override without explaining it.
 
@@ -73,9 +75,9 @@ A short write-up of the design and the compliance reasoning is in [CASE_STUDY.md
 
 ## The data
 
-Monthly recorded-offence aggregates from [SA Police "Crime statistics"](https://data.gov.au/data/dataset/crime-statistics) on data.gov.au, published per financial year as a CKAN datastore. Two financial-year resources — FY2024-25 and FY2025-26 to date — are unioned into a rolling window of roughly 21 months, long enough for year-on-year comparison.
+Monthly recorded-offence aggregates from [SA Police "Crime statistics"](https://data.sa.gov.au/data/dataset/crime-statistics) on data.sa.gov.au, published per financial year as a CKAN datastore, with the data.gov.au copy as a fallback. Two financial years, FY2024-25 and FY2025-26, are joined into one 24-month window (July 2024 to June 2026), long enough for year-on-year comparison. The July to September 2026 figures are published but not loaded yet.
 
-SA Police revised their Offence Level 2 labels for 2025-26 (for example "THEFT AND RELATED OFFENCES" became "THEFT"; "ACTS INTENDED TO CAUSE INJURY" became "ASSAULT"). A trend that spans the change would otherwise fragment, so both vocabularies are harmonised onto one stable scheme, applied identically in the live path and the bundled snapshot. CKAN's SQL endpoint blocks `CAST` (the count column is text), so aggregation is done client-side after a plain paginated `datastore_search` — about 165k rows across the two years, aggregated in a few seconds.
+SA Police revised their Offence Level 2 labels for 2025-26 (for example "THEFT AND RELATED OFFENCES" became "THEFT"; "ACTS INTENDED TO CAUSE INJURY" became "ASSAULT"). A trend that spans the change would otherwise fragment, so both vocabularies are harmonised onto one stable scheme, applied identically in the live path and the bundled snapshot. CKAN's SQL endpoint blocks `CAST` (the count column is text), so aggregation is done client-side after a plain paginated `datastore_search` — about 190,000 rows across the two years, aggregated in a few seconds.
 
 Cold pulls still take long enough that they must never block a request, so the data layer is stale-while-revalidate: requests are answered instantly from a bundled real-data snapshot (or the last live cache) while a background thread refreshes live data for subsequent calls. The `data_source` field in every response and audit entry states exactly which was used. The long tail of small suburbs is folded into one `OTHER SA AREAS` bucket so the region axis stays comparable.
 
@@ -87,10 +89,10 @@ A month-on-month percentage tells you what changed; it doesn't tell you whether 
 |---|---|---|
 | Is the trend real, or noise? | **Mann-Kendall** trend test (tie-corrected variance, two-sided *p*) | Non-parametric — assumes neither normality nor linearity, the standard for environmental and crime series. Reports significance, not just direction. |
 | How steep is it, robustly? | **Sen (Theil-Sen) slope** with 95% CI | A median of pairwise slopes, so one anomalous month can't drag the estimate. |
-| How much is just the calendar? | Additive **seasonal decomposition** (robust Theil-Sen detrend) | Crime is seasonal; the SA series peaks in March and troughs in July. Flagged *indicative* below two full years — honest about what ~21 months can support. |
+| How much is just the calendar? | Additive **seasonal decomposition** (robust Theil-Sen detrend) | Crime is seasonal; over the two years loaded, all SA offences peak in January and are lowest in June. Flagged *indicative* when the window is under two full years. |
 | What comes next, with what uncertainty? | Deseasonalised **level-plus-trend forecast** with an empirical prediction interval | Transparent and explainable on purpose: every projected figure traces to a named method, which is what lets the forecast itself be governed and faithfulness-checked. |
 
-On the dashboard these surface as a **forecast cone** on the trend chart, a **month × year seasonal heatmap**, and a plain-language *Statistical reading* card. In the narrative they read as, for example: *"A Mann-Kendall test finds no statistically significant trend (p=0.07), so the movement is within normal variation. The series is seasonal (strength 0.75), typically peaking in March."* The point is not the maths for its own sake — it is that a governed AI answer should state what it actually knows, and how confident it is, in terms an auditor can check.
+On the dashboard these surface as a **forecast cone** on the trend chart, a **month × year seasonal heatmap**, and a plain-language *Statistical reading* card. In the narrative they read as, for example: *"A Mann-Kendall test finds no statistically significant trend (p=0.503), so the movement is within normal variation. The series is seasonal (strength 0.78), typically peaking in January and easing in June."* The point is not the maths for its own sake — it is that a governed AI answer should state what it actually knows, and how confident it is, in terms an auditor can check.
 
 ## API
 
@@ -101,20 +103,25 @@ On the dashboard these surface as a **forecast cone** on the trend chart, a **mo
 | `POST /compare` | One offence scope across SA regions: aligned monthly series, totals, YoY, trend per region. Audit-logged and rate-limited like `/ask`. |
 | `POST /ask/multi` | A compound question over 2–6 offences, answered as a traceable tree: each offence is its own logged, faithfulness-checked sub-decision (`parent_decision_id`), and a parent decision synthesises them. The whole tree is in the tamper-evident chain. |
 | `GET /decisions` | The governance log, live. Most recent entries, `limit` up to 100. |
+| `GET /decisions.csv`, `GET /decisions.ndjson` | The published log as a download. |
 | `GET /decisions/verify` | Re-walk the audit log's hash chain and report whether it is intact, with the head-hash digest and the `decision_id` of any break. |
 | `GET /decisions/{decision_id}` | Resolve any `decision_id` from an answer to its published audit entry. |
 | `POST /decisions/{decision_id}/review` | Record a human review of a decision — reviewer, and an override with a required reason. Appended as its own audit event; the log is never mutated. Needs the review key, and is closed on the public demo. |
 | `GET /governance/summary` | The governance posture, quantified: review rate, reviews recorded, outstanding reviews, risk tiers, model breakdown. |
+| `GET /governance/register`, `/governance/transparency`, `/governance/impact-assessment`, `/governance/model-card` | Drafts of the governance documents, generated from the log. |
 | `GET /governance/faithfulness-eval` | How well the faithfulness check itself performs: precision/recall against a labelled set, the cases it misses, and the LLM-judge second signal. |
-| `GET /governance/compliance-report` | An auditor-ready report mapping the live log to ISO/IEC 42001, the NIST AI RMF, and the DTA Policy v2.0 — each requirement with how it's met, live evidence, and an honest status. |
+| `GET /governance/compliance-report` | Signal's own mapping to ISO/IEC 42001, the NIST AI RMF, and the DTA Policy v2.0: each requirement with how Signal approaches it, evidence from the log, and a status. The statuses are written in the code, not worked out from the log or audited. |
+| `/datasets`, `/resources/…` | The open-data explorer. Closed unless `SIGNAL_EXPLORER=1`, and closed on the public demo. |
 | `GET /health` | Liveness and version. |
 | `GET /docs` | OpenAPI docs. |
 
-![Region comparison on an OpenStreetMap base map — the explorer plots any geocoded dataset the same way](.github/maps.png)
+![Region comparison on an OpenStreetMap base map](.github/maps.png)
+
+<sub>Comparing regions. Taken in June 2026 on version 1.7.0, so the figures and layout have changed since, and the explorer tab isn't on the public demo.</sub>
 
 ## Status and roadmap
 
-![Roadmap to v1.0.0: interactive charts done; review workflow, audit export, test and freeze API, national data, scheduled refresh, and map view planned](.github/roadmap.svg)
+![Signal v1.0.0, all eight pieces shipped: interactive charts, review workflow, audit export, data.sa explorer, test and freeze API, national data, scheduled refresh and map view](.github/roadmap.svg)
 
 ### Highlights
 
@@ -122,9 +129,9 @@ The parts worth a closer look:
 
 - **Governance on the request path, enforced.** The analyst physically cannot answer without first writing a typed audit entry — every answer funnels through one logging choke point, and a conformance test drives each endpoint (including error paths) and fails CI if any answer's `decision_id` is not in the log. The guarantee is checked, not just asserted. Aligned to the DTA Policy v2.0, the EU AI Act, and the Privacy Act 1988 (Cth).
 - **Per-step accountability for multi-step answers.** A compound question (`POST /ask/multi`) is decomposed into linked sub-decisions — each its own logged, faithfulness-checked entry pointing back to a parent that synthesises them — and the whole decision tree sits in the tamper-evident chain. Accountability that survives multi-step reasoning is the problem the Five Eyes agentic-AI guidance named hardest; this is a concrete answer to it.
-- **All three mandatory DTA artefacts, generated live.** The use-case register, transparency statement, and AI use-case impact assessment are computed from the same log the product writes — never hand-authored, so they can't drift from what the system actually does.
+- **Drafts of three DTA documents, generated live.** The use-case register, transparency statement and impact assessment take their figures from the same log the product writes, so those can't drift from what the system did. The risks, the owner and the final judgement still need a person.
 - **Real statistics, not just percentages.** Mann-Kendall trend significance, robust Sen slopes with CIs, seasonal decomposition and a forecast with prediction intervals ([`stats.py`](signalkit/analyst/stats.py)) — surfaced as a forecast cone, a seasonal heatmap and a *Statistical reading* card, and stated in the narrative with their *p*-values. See [Statistical analysis](#statistical-analysis).
-- **The LLM is checked — and the check is measured.** Every model-written narrative is deterministically verified against the computed figures (no fabricated numbers, no trend it contradicts); a failure is rejected, the deterministic template is served, and the rejection is logged with a faithfulness score. The check's *own* accuracy is measured against a hand-labelled set and reported in the model card (`GET /governance/faithfulness-eval`): precision 1.0 (it never wrongly rejects a faithful narrative) and a known recall gap on semantic errors, which is why an LLM judge runs as an independent second signal. Honest about what the check can and cannot catch.
+- **The LLM is checked — and the check is measured.** Every model-written narrative is deterministically verified against the computed figures (no fabricated numbers, no trend it contradicts); a failure is rejected, the deterministic template is served, and the rejection is logged with a faithfulness score. The check's *own* accuracy is measured against 13 hand-labelled cases (`GET /governance/faithfulness-eval`): precision 1.0 (it wrongly rejected none of the faithful ones) and recall 0.44, because it misses errors of meaning, which is why an LLM judge runs as an independent second signal. Honest about what the check can and cannot catch.
 - **Two jurisdictions, one governed path.** SA Police and NYC NYPD run through the same analyst, plus a governed explorer over ~1,900 open datasets across data.sa / NSW / VIC and NYC Open Data. The explorer is off unless `SIGNAL_EXPLORER=1`, and it's off on the public demo.
 - **Live and durable.** Deployed on Modal with the audit log persisted to a Volume, so the trail survives cold starts. Frozen, contract-tested API at **v1.0.0**; tests, CI, and a health-checked Docker image.
 
@@ -167,7 +174,7 @@ The parts worth a closer look:
 
 ### Beyond 1.0.0 — the path to a product
 
-The sellable thing inside Signal is the governance layer, not the crime data — the crime analyst is its reference implementation. The plan runs from a portfolio project to a product worth paying for; see [ROADMAP.md](ROADMAP.md). In short: **v2** proves the governance (tamper-evident log ✓, a logging-invariant conformance test, a measured faithfulness eval, and the governance core extracted as a package); **v3** governs a multi-step analyst and hardens the deployment (durable store, multi-tenant, auth); **v4** productises it (a drop-in SDK and a hosted compliance control plane); **v5** makes it sellable (procurement-grade controls, an auditor-ready compliance report mapped to ISO 42001 / NIST AI RMF / the DTA requirements, and the commercial assets).
+The sellable thing inside Signal is the governance layer, not the crime data — the crime analyst is its reference implementation. The plan runs from a portfolio project to a product worth paying for; see [ROADMAP.md](ROADMAP.md). In short: **v2** proves the governance (tamper-evident log, a logging-invariant conformance test, a measured faithfulness eval, and the governance core as its own package, all four shipped); **v3** governs a multi-step analyst and hardens the deployment (durable store, multi-tenant, auth); **v4** productises it (a drop-in SDK and a hosted compliance control plane); **v5** makes it sellable (procurement-grade controls, an auditor-ready compliance report mapped to ISO 42001 / NIST AI RMF / the DTA requirements, and the commercial assets).
 
 - [ ] Unified cross-state crime comparison (blocked on NSW/VIC publishing queryable, not spreadsheet, data)
 
